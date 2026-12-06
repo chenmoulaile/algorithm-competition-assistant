@@ -276,7 +276,11 @@ def get_verdict_by_code(rtcode, runtime, time_limit_ms, memory_limit_mb,
     # SIGALRM produce. is_crash_exit_code() covers 128..192, so testing it
     # first made both branches below unreachable (dead code).
     if rtcode != 0:
-        if rtcode == 137 or rtcode == 9:
+        # 137 is the shell encoding of SIGKILL (128+9) and is what an OOM
+        # killer reports. Plain 9 is NOT: Python reports a POSIX signal as
+        # -9, and a program that simply `return 9;` was judged MLE without
+        # any memory measurement.
+        if rtcode == 137:
             return get_verdict('memory_limit_exceed')
         if rtcode == 124 or rtcode == 142:
             return get_verdict('time_limit_exceed')
@@ -606,9 +610,13 @@ def build_line_diff(expected, actual, max_ops=None):
         elif tag == 'delete':
             for k in range(i1, i2):
                 ops.append(('-', head + k + 1, we[k], ''))
+                if max_ops is not None and len(ops) >= max_ops:
+                    return ops, total
         elif tag == 'insert':
             for k in range(j1, j2):
                 ops.append(('+', head + k + 1, '', wa[k]))
+                if max_ops is not None and len(ops) >= max_ops:
+                    return ops, total
         if max_ops is not None and len(ops) >= max_ops:
             return ops, total
     return ops, total

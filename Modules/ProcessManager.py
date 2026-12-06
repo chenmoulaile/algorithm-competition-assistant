@@ -101,6 +101,32 @@ def _needs_shell(cmd):
 	return False
 
 
+def _absolutize_exe(cmd, run_cwd):
+	"""Make a relative executable in `cmd` absolute against `run_cwd`.
+
+	Windows-only, and only for the first token: CreateProcess resolves the
+	executable in the PARENT's working directory, so a custom run_cmd like
+	`"{file_name}.exe"` failed whenever Sublime was started in another
+	folder, even though the binary sat next to the source. Bare command
+	names (`g++`, `python`) are left alone - they come from PATH.
+	"""
+	if not cmd or not run_cwd:
+		return cmd
+	match = re.match(r'\s*("[^"]*"|[^\s]+)', cmd)
+	if not match:
+		return cmd
+	token = match.group(1)
+	raw = token[1:-1] if len(token) >= 2 and token[0] == '"' and token[-1] == '"' else token
+	if not raw or path.isabs(raw) or path.splitdrive(raw)[0]:
+		return cmd
+	if path.sep in raw or '/' in raw or path.splitext(raw)[1].lower() in (
+			'.exe', '.bin', '.out', '.run'):
+		candidate = path.join(run_cwd, raw)
+		if path.isfile(candidate):
+			return '"%s"%s' % (candidate, cmd[match.end():])
+	return cmd
+
+
 def _decode_output(data, errors='replace'):
 	"""Decode subprocess text: UTF-8 first, then the locale encoding.
 
@@ -612,19 +638,25 @@ class ProcessManager(object):
 		PIPE = subprocess.PIPE
 		# Windows: hide console window to avoid flashing
 		startupinfo = None
-		preexec_fn = None
+		spawn_kwargs = {}
 		if sublime.platform() == 'windows':
 			startupinfo = _hidden_startupinfo()
 		else:
 			# Own session so _kill_tree() can take the shell and the compiler
-			# down together instead of orphaning the compiler.
-			preexec_fn = os.setsid
+			# down together instead of orphaning the compiler. start_new_session
+			# is the thread-safe form of preexec_fn=os.setsid (compiles run on
+			# worker threads, where preexec_fn is documented as unsafe).
+			spawn_kwargs['start_new_session'] = True
 		# Same rule the run path applies: a shell only when the command needs
 		# one. Quoted paths (the common compile command) still take the shell;
 		# a bare `g++ -O2 main.cpp` no longer drags one in, which keeps the
 		# compile and the run path from disagreeing about the same command.
 		use_shell = _needs_shell(cmd)
-		if not use_shell:
+		if not use_shell and sublime.platform() != 'windows':
+			# POSIX shlex; on Windows it would eat the backslashes of an
+			# unquoted path ("C:\msys64\...\g++.exe" -> "C:msys64..."). There
+			# Popen takes the command string directly and CreateProcess does
+			# the Windows quoting.
 			try:
 				cmd = shlex.split(cmd)
 			except Exception:
@@ -637,7 +669,7 @@ class ProcessManager(object):
 			stderr=subprocess.STDOUT,
 			cwd=os.path.split(self.file)[0],
 			startupinfo=startupinfo,
-			preexec_fn=preexec_fn
+			**spawn_kwargs
 		)
 		# A compile the user walked away from is still a live g++ holding the
 		# output file open (see _track_live). The registration is removed
@@ -919,19 +951,21 @@ class ProcessManager(object):
 		self.terminated = False
 		self.close_stderr()
 		PIPE = subprocess.PIPE
-		preexec_fn = None
 
 		creationflags = 0
 		if sublime.platform() == 'windows':
 			use_shell = False
 			startupinfo = _hidden_startupinfo()
-			preexec_fn = None
 			# Own process group so the shell + program can be killed as a
 			# tree instead of leaving the program running (see terminate()).
 			creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+			# CreateProcess searches the PARENT's working directory for the
+			# executable, not the cwd= handed to Popen: a relative exe in a
+			# custom run_cmd failed whenever Sublime was started elsewhere.
+			# Make it absolute against the directory the program will run in.
+			cmd = _absolutize_exe(cmd, run_cwd)
 		else:
 			startupinfo = None
-			preexec_fn = os.setsid
 			# Only go through a shell when the command actually needs one
 			# (pipes, redirection, &&...). Spawning through sh made the
 			# memory sampler measure the shell and left the real program
@@ -971,7 +1005,9 @@ class ProcessManager(object):
 				bufsize=0,
 				cwd=run_cwd,
 				startupinfo=startupinfo,
-				preexec_fn=preexec_fn,
+				# Thread-safe form of preexec_fn=os.setsid; ignored on
+				# Windows, which uses the process group below instead.
+				start_new_session=True,
 				creationflags=creationflags
 			)
 		except Exception:

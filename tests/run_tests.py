@@ -612,6 +612,10 @@ def main():
         '\n'.join('a%d' % i for i in range(1500)), max_ops=7)
     check('the diff builder honours the display cap',
           len(capped_diff) == 7, str(len(capped_diff or [])))
+    capped_del, _ = verdict.build_line_diff(
+        '\n'.join('x%d' % i for i in range(50)), '', max_ops=5)
+    check('the diff cap also bounds a pure delete run',
+          len(capped_del) == 5, str(len(capped_del or [])))
 
     check('the diff cell budget is a named constant',
           '_DIFF_CELL_BUDGET' in verdict_src and 'autojunk=False' in verdict_src,
@@ -6360,9 +6364,14 @@ def main():
 
     check('the killed-by-signal exit codes keep their verdict',
           verdict.get_verdict_by_code(137, 10, 2000, 256, '', '', 'x\n')['name'] == 'MLE'
-          and verdict.get_verdict_by_code(9, 10, 2000, 256, '', '', 'x\n')['name'] == 'MLE'
           and verdict.get_verdict_by_code(124, 10, 2000, 256, '', '', 'x\n')['name'] == 'TLE'
           and verdict.get_verdict_by_code(1, 10, 2000, 256, '', '', 'x\n')['name'] == 'RE')
+    # A plain `return 9;` is an exit code, not an OOM kill: Python reports a
+    # POSIX signal as -9, and Windows has no 137. It used to be judged MLE
+    # without any memory measurement.
+    check('a program exiting with 9 is not judged MLE',
+          verdict.get_verdict_by_code(9, 10, 2000, 256, '', '', 'x\n')['name'] == 'RE'
+          and verdict.get_verdict_by_code(-9, 10, 2000, 256, '', '', 'x\n')['name'] == 'RE')
 
     _ole = verdict.apply_output_limit(verdict.get_verdict('accepted'), True)
     _tle_after_cap = verdict.apply_output_limit(
@@ -10335,6 +10344,95 @@ def main():
     _tester_init = inspect.signature(tm.CphTestManagerCommand.Tester.__init__)
     check('Tester has no mutable default tests list',
           _tester_init.parameters['tests'].default is None)
+
+    # ------------------------------------------------------------------
+    # Second deep review (v5.0.1): the fixes that need a pin.
+    # ------------------------------------------------------------------
+    _views_mod2 = importlib.import_module(pkg + '.core.cph_views')
+    _panel2 = sys.modules['sublime'].View(
+        settings={'cph_run_view': True, 'cph_run_source': 'D:/a/main.cpp'})
+    _panel2.set_name('main.cpp -run')
+    _views_mod2.tag_run_view(_panel2, None)
+    check('tagging with no source never clears a good tag',
+          _panel2.settings().get('cph_run_source') == 'D:/a/main.cpp',
+          repr(_panel2.settings().get('cph_run_source')))
+
+    _fold_tester = make_tester([tm.CphTestManagerCommand.Test('')])
+    _fold_tester._prog_out_parts[0].append('中文')
+    _fold_tester.fold_outputs(0)
+    check('folding output keeps counting UTF-8 bytes, not characters',
+          _fold_tester._prog_out_total[0] == 6,
+          str(_fold_tester._prog_out_total[0]))
+
+    _cs2 = importlib.import_module(pkg + '.core.cph_checker')
+    _stray = _cs2.config([42, 'x', {'extensions': ['cpp'], 'checker': 'c.cpp'}],
+                         'a.cpp')
+    check('a stray run_settings entry does not crash the checker config',
+          _stray is not None and _stray['path'].endswith('c.cpp'), repr(_stray))
+
+    _tm_src2 = _chk_src('test_manager.py')
+    check('the serial final drain cannot hang on a grandchild pipe',
+          'drain_thread.join(timeout=2.0)' in _tm_src2)
+    check('a large sample is fed off the worker before the watchdog needs it',
+          'feeder = threading.Thread(target=feed)' in _tm_src2)
+    check('a finished run is pinned to its test while the checker runs',
+          'stopped_test = self.running_test' in _tm_src2
+          and 'stopped_test != self.running_test' in _tm_src2)
+    check('the benchmark is a tracked, cancellable batch',
+          'tester.begin_batch(cancel)' in _tm_src2
+          and 'cancel=cancel, on_manager=tester.add_batch_manager' in _tm_src2)
+    check('a late gdb result needs the same Test object',
+          'self.tester.tests[test_id] is not test' in _tm_src2)
+    _gdb_src2 = _chk_src('core/cph_gdb_trace.py')
+    check('the gdb replay registers the binary it holds open',
+          'register_live(live_key' in _gdb_src2 and 'unregister_live(live_key)' in _gdb_src2)
+    _pm_src2 = _chk_src('Modules/ProcessManager.py')
+    pm_mod2 = importlib.import_module(pkg + '.Modules.ProcessManager')
+    _pm_code = [ln for ln in _pm_src2.splitlines()
+                if 'preexec_fn' in ln and not ln.lstrip().startswith('#')]
+    check('no preexec_fn is left in a worker-thread spawn',
+          not _pm_code and 'start_new_session=True' in _pm_src2, repr(_pm_code))
+    _abs_dir = _tempfile.mkdtemp(prefix='cph_abs_')
+    try:
+        open(os.path.join(_abs_dir, 'a.exe'), 'w').close()
+        check('a relative exe is resolved against the run directory',
+              pm_mod2._absolutize_exe('"a.exe" 1 2', _abs_dir)
+              == '"%s" 1 2' % os.path.join(_abs_dir, 'a.exe')
+              and pm_mod2._absolutize_exe('g++ -O2 a.cpp', _abs_dir)
+              == 'g++ -O2 a.cpp'
+              and pm_mod2._absolutize_exe('"a.exe"', _abs_dir).startswith('"')
+              and pm_mod2._absolutize_exe('/usr/bin/a.exe', _abs_dir)
+              == '/usr/bin/a.exe',
+              repr(pm_mod2._absolutize_exe('"a.exe" 1 2', _abs_dir)))
+    finally:
+        shutil.rmtree(_abs_dir, ignore_errors=True)
+    _par_src2 = _chk_src('core/cph_parallel.py')
+    check('the parallel path drains stdout for file-IO runs too',
+          'if not io_files:' in _par_src2
+          and _par_src2.index('def _drain_stdout') < _par_src2.index('drain_th.daemon'))
+    check('the parallel feeder always closes stdin',
+          'if input_text:\n                    manager.insert(input_text)' in _par_src2
+          and '\n                manager.close_stdin()' in _par_src2)
+    _auto_src2 = _chk_src('cph_auto.py')
+    check('auto-run reads the panel status, not a setting',
+          "settings().get('process_status')" not in _auto_src2
+          and "get_status('process_status')" in _auto_src2)
+    _int_src2 = _chk_src('core/cph_interactive.py')
+    check('the interactive watchdog starts at the process spawn',
+          "getattr(solution, 'spawn_time', None) or started" in _int_src2)
+    check('the interactive solution always talks over stdin',
+          "solution.set_io_spec({'mode': 'stdin'})" in _int_src2)
+    _man_src2 = _chk_src('cph_manual.py')
+    check('a dead terminal tab is reused instead of leaking a new one',
+          '_session_for_file_restart(term, file)' in _man_src2)
+    check('a line typed during the compile is queued, not dropped',
+          'pending_lines' in _man_src2 and 'take_pending' in _man_src2)
+    _doc_src2 = _chk_src('cph_doctor.py')
+    check('doctor can append to its read-only report',
+          "view.set_read_only(False)" in _doc_src2)
+    _comp_src2 = _chk_src('cph_companion.py')
+    check('unload closes the companion socket only after shutdown',
+          'def _shutdown(server=server)' in _comp_src2)
 
     print('')
     print('%d checks, %d failures' % (CHECKS[0], len(FAILURES)))

@@ -34,6 +34,11 @@ def _norm(path):
 
 def tag_run_view(view, source_file):
     """Mark a view as this source's run panel, carrying the source path."""
+    if not source_file:
+        # Nothing to tag with: a call from a panel-initiated run (run_file is
+        # None there) must never CLEAR a good tag - that silently demoted the
+        # panel to the colliding-name identity.
+        return
     try:
         view.settings().set(RUN_FLAG, True)
         view.settings().set(RUN_SOURCE, _norm(source_file))

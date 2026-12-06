@@ -32,6 +32,15 @@ def _resolve_source_file(view):
 	# whichever one the window listed first.
 	tagged = view.settings().get(RUN_SOURCE)
 	if tagged:
+		# RUN_SOURCE is normalised for identity (on Windows normcase
+		# lowercases), so prefer the real spelling from the source view
+		# when it is open - paths shown to the user should keep their case.
+		want = os.path.normcase(tagged)
+		for window in sublime.windows():
+			for v in window.views():
+				fn = v.file_name()
+				if fn and os.path.normcase(fn) == want:
+					return fn
 		return tagged
 	name = view.name() or ''
 	if name.endswith(' -run'):

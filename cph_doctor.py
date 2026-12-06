@@ -553,6 +553,13 @@ class CphDoctorCommand(sublime_plugin.TextCommand):
 
 		def append():
 			if view.is_valid():
+				# The report view is opened read-only (cph_test_detail_view),
+				# and a TextCommand on a read-only view gets edit=None, so
+				# every probe line was silently dropped.
+				try:
+					view.set_read_only(False)
+				except Exception:
+					pass
 				view.run_command('append', {'characters': text + '\n'})
 
 		sublime.set_timeout(append, 0)

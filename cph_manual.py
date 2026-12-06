@@ -92,6 +92,13 @@ class _Session(object):
 		self.pm.set_output_limit(limit)
 		self.compiling = False
 		self.running = False
+		# Lines typed while the compile was still running: there is no process
+		# to write them to yet, and dropping them made the echo a lie.
+		self.pending_lines = []
+
+	def take_pending(self):
+		lines, self.pending_lines = self.pending_lines, []
+		return lines
 
 	# -- 状态 ------------------------------------------------------------
 	def alive(self):
@@ -189,6 +196,13 @@ class _Session(object):
 			# 主线程实现一致，不启动泵、不发退出消息。
 			return
 		self.running = True
+		# Whatever was typed during the compile goes in now, before the pump
+		# could see EOF from a program that finished immediately.
+		for line in self.take_pending():
+			try:
+				self.pm.insert(line + '\n')
+			except Exception:
+				pass
 		pump = threading.Thread(target=self._pump)
 		pump.daemon = True
 		pump.start()
@@ -286,6 +300,11 @@ class CphManualOpenCommand(sublime_plugin.WindowCommand):
 			if sess and sess.alive():
 				window.focus_view(term)
 				return
+			# 旧会话已结束：复用这个终端页（保留历史输出）开新一轮，
+			# 而不是每次重启都新开一个 -term 标签。
+			window.focus_view(term)
+			_session_for_file_restart(term, file)
+			return
 		# run_cmd 没配置/不是字符串时 run_file 会把 None 交给 Popen 炸掉，
 		# 提前拦下，给一条能看懂的话。
 		probe = ProcessManager(file, '',
@@ -389,12 +408,19 @@ class CphManualSendLineCommand(sublime_plugin.TextCommand):
 		if sess:
 			_commit_send(view, edit, line)
 			sess.pm.insert(line + '\n')
-		else:
-			# 程序已经退出：回车只补换行，stdin 写入是空操作。
+			return
+		other = _session_for(view)
+		if other is not None and not other.closed and other.compiling:
+			# 编译还没结束：程序还不存在。回显这一行，等进程起来再写进去，
+			# 而不是让它看起来已经发送了。
 			_commit_send(view, edit, line)
-			if _session_for(view) and _session_for(view).closed:
-				sublime.status_message('[Algorithm Competition Assistant] %s'
-									   % t('manual_program_ended'))
+			other.pending_lines.append(line)
+			return
+		# 程序已经退出：回车只补换行，stdin 写入是空操作。
+		_commit_send(view, edit, line)
+		if other is not None and other.closed:
+			sublime.status_message('[Algorithm Competition Assistant] %s'
+								   % t('manual_program_ended'))
 
 
 def _pending(view):

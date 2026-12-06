@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 
 from .cph_i18n import t
+from .cph_verdict import is_crash_exit_code
 
 #: testlib exit code -> verdict name
 EXIT_CODES = {
@@ -82,6 +83,9 @@ def config(run_settings, file, settings=None):
 		return None
 	ext = os.path.splitext(file)[1][1:]
 	for entry in run_settings:
+		if not isinstance(entry, dict):
+			# A hand-edited settings file may carry a stray string/int.
+			continue
 		if ext in (entry.get('extensions') or []):
 			checker = (entry.get('checker') or '').strip()
 			if not checker:
@@ -221,7 +225,9 @@ def executable(cfg):
 			# Own session, so a timed-out compile can be taken down together
 			# with the g++ the shell started (see _reap) instead of orphaning
 			# it - the same rule the runner's compile path applies.
-			compile_kwargs['preexec_fn'] = os.setsid
+			# start_new_session, not preexec_fn: this runs on a worker thread
+			# of a multi-threaded host, where preexec_fn is documented unsafe.
+			compile_kwargs['start_new_session'] = True
 		proc = subprocess.Popen(cmd, shell=True, startupinfo=startupinfo,
 								**compile_kwargs)
 		out = proc.communicate(timeout=_COMPILE_TIMEOUT)[0]
@@ -432,7 +438,10 @@ def judge(cfg, exe, input_text, output_text, expected_text, workdir=None):
 		_cleanup(workdir)
 	message = decode_output(out).strip()
 	name = EXIT_CODES.get(code, 'unknown_error')
-	if code is not None and code < 0:
+	# Windows reports a crash as a positive NTSTATUS (e.g. 0xC0000005), not
+	# a negative POSIX signal, so `code < 0` alone turned every Windows
+	# checker crash into UKE.
+	if is_crash_exit_code(code):
 		name = 'runtime_error'
 	return {'ok': name == 'accepted', 'verdict': name, 'message': message}
 

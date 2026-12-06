@@ -128,23 +128,24 @@ def _run_one(make_manager, input_text, expected, time_limit_ms, memory_limit_mb,
         deadline = None
         if time_limit_ms:
             deadline = started + float(time_limit_ms) / 1000.0 + _GRACE_SECONDS
-        if input_text:
-            def _feed():
-                try:
+        def _feed():
+            try:
+                if input_text:
                     manager.insert(input_text)
-                    # EOF after the stored sample: a program that reads until
-                    # the end of stdin would otherwise hang and be reported
-                    # TLE.
-                    manager.close_stdin()
-                except Exception:
-                    pass
-            # A feeder thread, like cph_stress._feed: a program that never
-            # reads its stdin parks the writer in write() until the deadline
-            # kill closes the pipe - the wait loop below keeps running and
-            # the batch no longer stalls.
-            feed_th = threading.Thread(target=_feed)
-            feed_th.daemon = True
-            feed_th.start()
+                # EOF after the stored sample: a program that reads until the
+                # end of stdin would otherwise hang and be reported TLE. An
+                # EMPTY stored sample is still a complete input - the judge
+                # gives EOF - so it closes stdin too.
+                manager.close_stdin()
+            except Exception:
+                pass
+        # A feeder thread, like cph_stress._feed: a program that never
+        # reads its stdin parks the writer in write() until the deadline
+        # kill closes the pipe - the wait loop below keeps running and
+        # the batch no longer stalls.
+        feed_th = threading.Thread(target=_feed)
+        feed_th.daemon = True
+        feed_th.start()
 
         # A large output would otherwise sit in the pipe unread while this
         # thread polls: past the OS pipe buffer (~64 KB on Linux) the program
@@ -156,24 +157,29 @@ def _run_one(make_manager, input_text, expected, time_limit_ms, memory_limit_mb,
         # post-exit read-back.
         chunks = []
         drain_th = None
-        if not io_files:
-            def _drain_stdout():
-                try:
-                    while manager.is_stopped() is None:
-                        part = manager.read(_OUT_CHUNK)
-                        if part:
+        # Also for file-IO runs: their ANSWER is in the file, but stdout is
+        # still a connected pipe. A program that prints more than the OS
+        # buffer blocks in write() and was killed as TLE (or hung forever
+        # without a limit). The serial path drains it too; here it is
+        # discarded instead of accumulated.
+        def _drain_stdout():
+            try:
+                while manager.is_stopped() is None:
+                    part = manager.read(_OUT_CHUNK)
+                    if part:
+                        if not io_files:
                             chunks.append(part)
-                        else:
-                            # Either EOF of a stream still at its start or a
-                            # chunk the output cap swallowed; both mean "no
-                            # data right now", so wait for the process rather
-                            # than declaring the stream finished.
-                            time.sleep(0.01)
-                except Exception:
-                    pass
-            drain_th = threading.Thread(target=_drain_stdout)
-            drain_th.daemon = True
-            drain_th.start()
+                    else:
+                        # Either EOF of a stream still at its start or a
+                        # chunk the output cap swallowed; both mean "no
+                        # data right now", so wait for the process rather
+                        # than declaring the stream finished.
+                        time.sleep(0.01)
+            except Exception:
+                pass
+        drain_th = threading.Thread(target=_drain_stdout)
+        drain_th.daemon = True
+        drain_th.start()
 
         killed = False
         cancelled = False
@@ -243,7 +249,8 @@ def _run_one(make_manager, input_text, expected, time_limit_ms, memory_limit_mb,
                         part = manager.read(_OUT_CHUNK)
                         if not part:
                             break
-                        chunks.append(part)
+                        if not io_files:
+                            chunks.append(part)
                 except Exception:
                     pass
 

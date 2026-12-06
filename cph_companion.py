@@ -943,8 +943,19 @@ def plugin_unloaded():
     except Exception:
         return
     if server is not None:
+        # shutdown() has to return before server_close(): closing the socket
+        # under serve_forever races the thread still using it (the same rule
+        # _stop_listener follows).
+        def _shutdown(server=server):
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
         try:
-            threading.Thread(target=server.shutdown, daemon=True).start()
-            server.server_close()
+            threading.Thread(target=_shutdown, daemon=True).start()
         except Exception:
             pass

@@ -92,7 +92,11 @@ def _start_run(view, settings, file_name):
 		if window is None:
 			return
 		run_view = _run_view_of(window, file_name)
-		if run_view is not None and run_view.settings().get('process_status') == 'RUNNING':
+		# process_status is a view STATUS (view.set_status), not a setting:
+		# reading it from settings() always returned None, so auto-run
+		# restarted - and killed - a run that was still going.
+		if run_view is not None and run_view.get_status('process_status') in (
+				'RUNNING', 'COMPILING'):
 			return
 		try:
 			if run_view is not None:
@@ -216,7 +220,8 @@ class CphAutoSaveListener(sublime_plugin.EventListener):
 				return
 			window = view.window()
 			run_view = _run_view_of(window, file_name)
-			if run_view is not None and run_view.settings().get('process_status') == 'RUNNING':
+			if run_view is not None and run_view.get_status(
+					'process_status') in ('RUNNING', 'COMPILING'):
 				return
 			_start_run(view, settings, file_name)
 

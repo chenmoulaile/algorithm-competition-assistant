@@ -386,21 +386,38 @@ def replay(gdb, program, log_path, stdin_bytes=None, timeout=5.0, cwd=None):
                                 cwd=cwd, startupinfo=_hidden(), **spawn_kwargs)
     except Exception:
         return '', ''
+    # Register gdb (and the debuggee it launched) like any other child: it
+    # holds the binary open for up to `timeout` seconds, and a compile that
+    # starts meanwhile used to fail on Windows with "Permission denied" for a
+    # process nothing knew about.
+    live_key = 'gdb:%s:%s' % (os.getpid(), proc.pid)
     try:
-        out, _err = proc.communicate(payload, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        # A program that really does run forever lands here: no crash in the
-        # log, so the caller keeps its TLE.
-        _kill_tree(proc)
-        try:
-            out, _err = proc.communicate(timeout=2)
-        except Exception:
-            out = b''
+        from .cph_state import register_live, unregister_live
     except Exception:
-        _kill_tree(proc)
-        return '', ''
+        register_live = unregister_live = None
+    if register_live is not None:
+        register_live(live_key,
+                      lambda p=proc: p.poll() is None,
+                      lambda p=proc: _kill_tree(p),
+                      exe_path=program)
+    try:
+        try:
+            out, _err = proc.communicate(payload, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # A program that really does run forever lands here: no crash in the
+            # log, so the caller keeps its TLE.
+            _kill_tree(proc)
+            try:
+                out, _err = proc.communicate(timeout=2)
+            except Exception:
+                out = b''
+        except Exception:
+            _kill_tree(proc)
+            return '', ''
     finally:
         _kill_tree(proc)
+        if unregister_live is not None:
+            unregister_live(live_key)
     log_text = ''
     try:
         with open(log_path, 'r', encoding='utf-8', errors='replace') as fh:

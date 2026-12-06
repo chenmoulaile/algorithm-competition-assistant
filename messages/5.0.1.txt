@@ -1,0 +1,37 @@
+Algorithm Competition Assistant 5.0.1
+======================================
+
+A correctness release: the same binary now gets the same verdict from every
+entry point, and panels of same-named files no longer interfere.
+
+Important fixes:
+* Serial output over max_output_bytes is judged OLE, like the parallel path
+  (it used to pass as AC/WA on the kept prefix).
+* Parallel judging no longer invents a 10 s limit when no time limit is
+  configured, and ignore_stderr=false now behaves like the serial path.
+* Interactive problems enforce the solution's own time limit and memory
+  limit (TLE/MLE) instead of only the interactor's wall clock.
+* A checker/interactor configured as a path containing spaces is treated as
+  a path, not split into a command.
+* Run panels, auto-run, benchmark, sample refresh and stress pages identify
+  their source by full path: two main.cpp files no longer close, overwrite or
+  drive each other. Closing a stress page also stops its minimizer.
+* The gdb crash replay runs in the background, so TLE/RE no longer freeze the
+  editor; crash lines survive restarts.
+* The manual terminal no longer spins a CPU core at the output cap; lines
+  typed during a compile are queued; a finished terminal tab is reused.
+* Doctor uses the runtime's checker/interactor parsing and checks the real
+  tests path. Export failed tests skips manually stopped (SK) tests.
+* Auto-format on save never reverts over unsaved edits.
+* A compile that exits 0 but produced no binary is reported as a failure.
+* A program exiting with code 9 is no longer judged MLE; a Windows checker
+  crash is RE, not UKE.
+* inf/nan in numeric option panels keeps the old value instead of crashing.
+* A stray non-dict run_settings entry no longer breaks checker/interactor
+  config.
+* Windows: a relative exe in a custom run_cmd is resolved against the source
+  directory.
+* One "Sample Input / Sample Output" label with two blocks now yields a
+  sample pair.
+
+Regression tests: 1214 checks, 0 failures.

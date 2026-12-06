@@ -66,6 +66,9 @@ def config(run_settings, file):
 		return None
 	ext = os.path.splitext(file)[1][1:]
 	for entry in run_settings:
+		if not isinstance(entry, dict):
+			# A hand-edited settings file may carry a stray string/int.
+			continue
 		if ext in (entry.get('extensions') or []):
 			interactor = (entry.get('interactor') or '').strip()
 			if not interactor:
@@ -271,6 +274,14 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 	try:
 		solution = make_solution()
 		solution.set_separate_stderr(True)
+		# The dialogue is the input: a problem that also has saved file-IO
+		# names must not put the solution in files mode, where every prompt
+		# from the interactor is silently dropped (insert() is a no-op there).
+		if hasattr(solution, 'set_io_spec'):
+			try:
+				solution.set_io_spec({'mode': 'stdin'})
+			except Exception:
+				pass
 		if time_limit_ms:
 			solution.set_time_limit(time_limit_ms)
 		if memory_limit_mb:
@@ -403,7 +414,11 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 		# a solution that ran 3x over its limit could still be judged AC.
 		solution_deadline = None
 		if time_limit_ms:
-			solution_deadline = started + float(time_limit_ms) / 1000.0 + _GRACE_SECONDS
+			# From the moment the process came to life, like serial and
+			# parallel: charging Windows spawn time (tens of ms) to the
+			# solution flipped near-limit ACs into TLE.
+			clock_start = getattr(solution, 'spawn_time', None) or started
+			solution_deadline = clock_start + float(time_limit_ms) / 1000.0 + _GRACE_SECONDS
 		timed_out = False
 		solution_timed_out = False
 		cancelled = False
@@ -528,6 +543,9 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 					if proc.is_stopped() is None:
 						proc.terminate()
 					proc.close_stderr()
+					release = getattr(proc, 'release_io_dir', None)
+					if release is not None:
+						release()
 			except Exception:
 				pass
 		try:

@@ -1248,6 +1248,11 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 				# Thread of an older run (its process was replaced): its
 				# result belongs to a test that no longer exists.
 				return
+			# The checker below can take seconds, and a new run / 'next test'
+			# may start meanwhile: running_test then points at another test,
+			# and this run's verdict would be written onto it. Pin both now.
+			stopped_test = self.running_test
+			stopped_gen = self._active_gen
 			# The verdict is about to be made from prog_out: fold whatever the
 			# pump still held in its parts list in first.
 			self.fold_outputs(self.running_test)
@@ -1280,7 +1285,12 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 			# thread, and building the verdict cards / phantoms off-thread is
 			# what made the panel crash at random.
 			def deliver(self=self, rtcode=rtcode, runtime=runtime,
-						crash_line=crash_line, checker=checker_result):
+						crash_line=crash_line, checker=checker_result,
+						stopped_test=stopped_test, stopped_gen=stopped_gen):
+				if stopped_gen != self._active_gen or \
+						stopped_test != self.running_test:
+					# A newer run took the panel while the checker ran.
+					return
 				if type(self.process_manager) == ProcessManager:
 					self.on_status_change('STOPPED')
 				# The verdict redraws the panel from prog_out on the main
@@ -1375,7 +1385,10 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 						continue
 					joined = self.prog_out[i] + ''.join(parts)
 					del parts[:]
-					self._prog_out_total[i] = len(joined)
+					# max_output_bytes counts UTF-8 BYTES (__on_out adds
+					# utf8_len); len() is characters, so one fold silently
+					# tripled the budget for CJK output.
+					self._prog_out_total[i] = utf8_len(joined)
 					self.prog_out[i] = joined
 
 		def flush_pending_out(self):
@@ -1443,16 +1456,45 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 					# would then be reported as TLE.
 					if not files_io:
 						self.__on_out(s, gen)
+					if not s:
+						# EOF while the process still runs (freopen to a file,
+						# fclose(stdout), a grandchild holding the pipe): read()
+						# returns '' at once, so this loop spun a full core.
+						# Wait for the process instead of polling the pipe.
+						sleep(0.01)
 				# Final drain. The process is gone so whatever is left is
 				# already in the pipe, but a single bounded read would drop
 				# everything past the first chunk: keep going until EOF.
+				# In its own thread with a join timeout, because a grandchild
+				# that inherited stdout can keep the pipe open after the
+				# direct child exited - a plain read() would then block
+				# forever, __on_stop would never run and the panel would stay
+				# RUNNING (terminate() cannot kill an exited process).
+				drain_failure = {}
+
+				def _final_drain(files_io=files_io, gen=gen, failure=drain_failure):
+					try:
+						while True:
+							s = proc.read(_OUT_CHUNK)
+							if not s:
+								break
+							if not files_io:
+								self.__on_out(s, gen)
+					except Exception as e:
+						failure['error'] = e
+
 				try:
-					while True:
-						s = proc.read(_OUT_CHUNK)
-						if not s:
-							break
-						if not files_io:
-							self.__on_out(s, gen)
+					drain_thread = threading.Thread(target=_final_drain)
+					drain_thread.daemon = True
+					drain_thread.start()
+					drain_thread.join(timeout=2.0)
+					if drain_thread.is_alive():
+						# Whatever is still unread stays unread; say the
+						# output may be incomplete instead of hanging.
+						drain_failure.setdefault(
+							'error', 'stdout stayed open after the process exited')
+					if drain_failure:
+						raise drain_failure['error']
 				except Exception as e:
 					# A failed final drain can leave the tail of the answer
 					# unread, and a truncated output judged against a complete
@@ -1640,14 +1682,35 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 			# before the program started, so the clock starts now even for an
 			# empty test point (the judge would have given it an empty file too).
 			self._clock_start = None if (self.awaiting_input and not files_io) else self._spawn_moment()
-			self.process_manager.write(input_text)
-			# The stored sample is the whole input, so the program must see
-			# EOF - exactly like on the judge. An EMPTY sample is the
-			# placeholder waiting for the user to paste, so stdin stays open.
-			if (input_text and input_text.strip()) or files_io:
-				self.process_manager.close_stdin()
 			if self._clock_start is None and input_text and input_text.strip():
 				self._clock_start = self._spawn_moment()
+			awaiting = self.awaiting_input
+
+			def feed(text=input_text, files=files_io, awaiting=awaiting):
+				try:
+					if text:
+						self.process_manager.write(text)
+					# The stored sample is the whole input, so the program must
+					# see EOF - exactly like on the judge. An EMPTY sample is
+					# the placeholder waiting for the user to paste, so stdin
+					# stays open only while awaiting input; a stored empty test
+					# is a complete input and closes it.
+					if files or (text and text.strip()) or not awaiting:
+						self.process_manager.close_stdin()
+				except Exception:
+					pass
+
+			# A large sample is fed on its own thread: write() blocks once the
+			# OS pipe buffer is full, and this used to run BEFORE the pump and
+			# the TLE watchdog even started - a program that never reads stdin
+			# could hang the run forever with a configured time limit. Small
+			# samples stay synchronous (they always fit in the buffer).
+			if len(input_text or '') > 1024:
+				feeder = threading.Thread(target=feed)
+				feeder.daemon = True
+				feeder.start()
+			else:
+				feed()
 			post_to_ui(lambda: self.on_insert(input_text, epoch=self.epoch))
 
 		def next_test(self, tie_pos, cb):
@@ -2398,13 +2461,35 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 		print('[Algorithm Competition Assistant] benchmark aborted: compile failed')
 
 	def _benchmark_batch(self, runs, index, expected, test, time_limit_ms, memory_limit_mb):
-		run_parallel_batch(
-			self.manager_factory(time_limit_ms, memory_limit_mb),
-			[(test.test_string, expected)] * runs,
-			workers=1, time_limit_ms=time_limit_ms,
-			memory_limit_mb=memory_limit_mb,
-			float_tolerance=0, regard_pe_as_ac=False,
-			on_done=lambda results: self.report_benchmark(index, runs, results))
+		tester = self.tester
+		if tester is None:
+			return
+		# Tracked like any batch: without begin_batch, Ctrl+X, Run and closing
+		# the panel had nothing to cancel and could not see the benchmark at
+		# all (its processes outlived them).
+		cancel = threading.Event()
+		epoch = getattr(self, 'tester_epoch', 0)
+		tester.begin_batch(cancel)
+
+		def done(results):
+			tester.finish_batch()
+			if cancel.is_set() or tester is not self.tester or \
+					epoch != getattr(self, 'tester_epoch', None):
+				return
+			self.report_benchmark(index, runs, results)
+		try:
+			run_parallel_batch(
+				self.manager_factory(time_limit_ms, memory_limit_mb),
+				[(test.test_string, expected)] * runs,
+				workers=1, time_limit_ms=time_limit_ms,
+				memory_limit_mb=memory_limit_mb,
+				float_tolerance=0, regard_pe_as_ac=False,
+				on_done=done, cancel=cancel, on_manager=tester.add_batch_manager)
+		except Exception as e:
+			# A pool that never started would leave the panel in the batch
+			# state forever.
+			tester.finish_batch()
+			self._benchmark_compile_failed('%s: %s' % (type(e).__name__, e))
 
 	def report_benchmark(self, index, runs, results):
 		times = [r.get('runtime') or 0 for r in (results or []) if r]
@@ -2415,6 +2500,13 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 			self.set_compile_bar('')
 			sublime.status_message('[Algorithm Competition Assistant] ' + t('benchmark_no_test'))
 			return
+		try:
+			if self.view.window() is None:
+				# The panel was closed while the runs were going: no card to
+				# write the numbers into.
+				return
+		except Exception:
+			pass
 		best = min(times)
 		worst = max(times)
 		average = int(sum(times) / float(len(times)))
@@ -3844,7 +3936,7 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 		if not self.out_region_set:
 			self.out_region_set = True
 
-	def _apply_replayed_crash(self, test_id, location, from_verdict=None):
+	def _apply_replayed_crash(self, test, test_id, location, from_verdict=None):
 		"""Main thread: write a gdb result into the card it belongs to."""
 		try:
 			if self.tester is None or test_id >= len(self.tester.tests):
@@ -3854,7 +3946,10 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 				# A newer run owns the panel regions now; do not repaint
 				# under it.
 				return
-			test = self.tester.tests[test_id]
+			if self.tester.tests[test_id] is not test:
+				# The list shifted (a test was deleted or swapped) while gdb
+				# ran: the index now names a different card.
+				return
 			crash_line = '%s:%d' % location
 			test.crash_line = crash_line
 			test.crash_path = location[0]
@@ -3870,7 +3965,7 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 			print('[Algorithm Competition Assistant] replay update failed: %s' % e)
 
 	def _replay_crash_async(self, pm, source_file, stdin_text, time_limit_ms,
-						   epoch, test_id, from_verdict=None):
+						   epoch, test, test_id, from_verdict=None):
 		"""Run the gdb replay off the UI thread.
 
 		It waits up to 5 s for gdb, and it used to run inside on_stop - so
@@ -3887,7 +3982,8 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 				if epoch is not None and epoch != getattr(
 						self, 'tester_epoch', None):
 					return
-				self._apply_replayed_crash(test_id, location, from_verdict)
+				self._apply_replayed_crash(test, test_id, location,
+										   from_verdict)
 
 			post_to_ui(deliver)
 
@@ -3976,7 +4072,8 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 				# shown at once and upgraded to RE if a frame comes back.
 				self._replay_crash_async(
 					pm, getattr(pm, 'file', None) or self.dbg_file, _inp,
-					time_limit_ms, epoch, test_id, from_verdict='TLE')
+					time_limit_ms, epoch, tester.tests[test_id], test_id,
+					from_verdict='TLE')
 				verdict = get_verdict('time_limit_exceed')
 		elif getattr(pm, 'terminated', False):
 			# stopped manually by the user -> not a real judge result
@@ -4053,7 +4150,8 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 				# gdb can take seconds: leave the card as it is for now and
 				# fill the frame in when the replay returns.
 				self._replay_crash_async(pm, source_file, _inp, time_limit_ms,
-										 epoch, test_id)
+										 epoch, self.tester.tests[test_id],
+										 test_id)
 			if location:
 				crash_line = '%s:%d' % location
 				self.tester.tests[test_id].crash_line = crash_line
@@ -4239,11 +4337,23 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 		window = self.view.window()
 		if window is None:
 			return
+		owner = self.view.id()
 		stale = []
 		for wv in window.views():
-			name = wv.name() or ''
-			if re.match(r'^test \d+ -(edit|answer)$', name):
-				stale.append(wv)
+			# Identity by setting, never by the name alone: a sibling panel of
+			# another problem (or a user's saved file called 'test 1 -edit')
+			# must not be closed from here.
+			try:
+				if not wv.settings().get('cph_edit_view'):
+					continue
+				if wv.settings().get('cph_edit_source') != owner:
+					continue
+				if wv.is_dirty():
+					# Unsaved typing: closing a scratch view throws it away.
+					continue
+			except Exception:
+				continue
+			stale.append(wv)
 		for wv in stale:
 			try:
 				wv.close()
@@ -4372,20 +4482,43 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 		if window is None:
 			return None
 		code = None
+		# The panel carries its source's full path: with two main.cpp open,
+		# the basename below attached this panel to the wrong one.
+		tagged = None
 		try:
-			code = window.find_open_file(base)
+			tagged = v.settings().get('cph_run_source')
 		except Exception:
-			code = None
-		if code is None:
-			# Fallback for hosts without Window.find_open_file: scan views.
+			tagged = None
+		if tagged:
+			want = os.path.normcase(os.path.normpath(tagged))
 			try:
 				for cand in window.views():
 					fname = cand.file_name() or ''
-					if os.path.split(fname)[1] == base:
+					if fname and os.path.normcase(os.path.normpath(fname)) == want:
 						code = cand
 						break
 			except Exception:
-				return None
+				code = None
+			if code is None:
+				try:
+					code = window.find_open_file(tagged)
+				except Exception:
+					code = None
+		if code is None and not tagged:
+			try:
+				code = window.find_open_file(base)
+			except Exception:
+				code = None
+			if code is None:
+				# Fallback for hosts without Window.find_open_file: scan views.
+				try:
+					for cand in window.views():
+						fname = cand.file_name() or ''
+						if os.path.split(fname)[1] == base:
+							code = cand
+							break
+				except Exception:
+					return None
 		if code is None or not code.file_name():
 			return None
 		code_file = code.file_name()
@@ -4521,15 +4654,6 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 		v.set_scratch(True)
 		v.run_command('set_setting', {'setting': 'fold_buttons', 'value': False})
 		v.run_command('set_setting', {'setting': 'line_numbers', 'value': False})
-		# 'cph_run_view' marks this scratch view as the run panel. The old
-		# status key still exists but now carries something useful
-		# (language and limits) instead of the FOC-era 'opdebugger-file'.
-		tag_run_view(v, run_file)
-		try:
-			v.set_status('opd_info', run_view_status_label(
-				run_file, time_limit_ms, memory_limit_mb))
-		except Exception as e:
-			print('[Algorithm Competition Assistant] status label failed: %s' % e)
 		self.clear_all()
 		self.close_edit_views()
 		if load_session:
@@ -4566,6 +4690,19 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 			self.dbg_file = run_file
 			self.build_sys = build_sys
 			self.code_view_id = code_view_id
+
+		# Tag AFTER the session branch settled `run_file`: a run started from
+		# inside the panel passes None, and tagging before the restore cleared
+		# the good full-path tag (demoting the panel to the colliding name).
+		# 'cph_run_view' marks this scratch view as the run panel. The old
+		# status key still exists but now carries something useful
+		# (language and limits) instead of the FOC-era 'opdebugger-file'.
+		tag_run_view(v, run_file)
+		try:
+			v.set_status('opd_info', run_view_status_label(
+				run_file, time_limit_ms, memory_limit_mb))
+		except Exception as e:
+			print('[Algorithm Competition Assistant] status label failed: %s' % e)
 
 		# A fresh run supersedes the previous run's detail tabs. Close this
 		# source's own detail views so the rebuild starts clean; the run view
@@ -5667,8 +5804,10 @@ class CphViewTesterCommand(sublime_plugin.TextCommand):
 			self.have_tied_dbg = True
 			create_new = True
 			if get_settings().get('close_sidebar'):
+				# Window methods belong on the main thread: this used to be
+				# scheduled on the async worker.
 				try:
-					sublime.set_timeout_async(lambda window=window: window.set_sidebar_visible(False), 50)
+					sublime.set_timeout(lambda window=window: window.set_sidebar_visible(False), 50)
 				except Exception:
 					pass
 			dbg_view.run_command('toggle_setting', {'setting': 'word_wrap'})
