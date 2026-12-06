@@ -87,6 +87,32 @@ def config(run_settings, file, settings=None):
 			if not checker:
 				return None
 			src_dir = os.path.dirname(os.path.abspath(file))
+			# What exists on disk decides path vs command. A checker living
+			# under "C:\Users\My Name\..." contains a space but is a single
+			# source path; splitting it first ran the wrong file (or reported
+			# checker_missing).
+			direct = checker if os.path.isabs(checker) else os.path.join(src_dir, checker)
+			if not os.path.isfile(direct):
+				try:
+					tokens = shlex.split(checker)
+				except ValueError:
+					tokens = []
+				if len(tokens) == 1:
+					candidate = (tokens[0] if os.path.isabs(tokens[0])
+								 else os.path.join(src_dir, tokens[0]))
+					if os.path.isfile(candidate):
+						direct = candidate
+			if os.path.isfile(direct):
+				path = os.path.normpath(direct)
+				return {
+					'path': path,
+					'dir': os.path.dirname(path),
+					'name': os.path.splitext(os.path.basename(path))[0],
+					'style': (entry.get('checker_style') or 'testlib').strip().lower(),
+					'compile_cmd': entry.get('checker_compile_cmd') or DEFAULT_COMPILE_CMD,
+					'time_limit_ms': entry.get('checker_time_limit_ms') or 10000,
+					'command': None,
+				}
 			# A value with a space is a COMMAND, not a source path:
 			# "python checker.py" is the natural way to write a script
 			# checker, and forcing it through a C++ compile command failed.

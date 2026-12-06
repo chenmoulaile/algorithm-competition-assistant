@@ -728,6 +728,19 @@ class ProcessManager(object):
 
 				if returncode == 0:
 					compile_result = compile_result + self._artifact_note(cmd)
+					# The compiler said 0 but wrote nothing: the next step would
+					# be "run failed" with no clue. Treat it as a failed compile
+					# (only when the command names an -o artifact at all; an
+					# interpreted entry has none).
+					try:
+						wanted, actual = self.artifact_paths(cmd)
+					except Exception:
+						wanted, actual = None, None
+					if wanted is not None and actual is None:
+						returncode = 1
+						compile_result += (
+							'[Algorithm Competition Assistant] treating this as a '
+							'failed compile: there is nothing to run\n')
 				return (returncode, compile_result)
 			except Exception as e:
 				return (1, '[Algorithm Competition Assistant] failed to run compile command: %s\n(cmd: %s)' % (e, cmd))
@@ -887,6 +900,16 @@ class ProcessManager(object):
 			else:
 				raise AssertionError('cant run process because is already running')
 		cmd = self.get_run_cmd(' '.join(args or []))
+		if cmd is None:
+			# A run_settings entry with run_cmd missing/null used to reach
+			# _needs_shell() and die with "'NoneType' object is not iterable".
+			raise RuntimeError(
+				'no run_cmd is configured for %s: add one to its run_settings '
+				'entry' % path.basename(self.file))
+		if cmd == -1:
+			raise RuntimeError(
+				'no run_settings entry matches %s: add its extension first'
+				% path.basename(self.file))
 		# File-IO problems run inside a scratch directory that holds the sample
 		# under the name the statement gives; stdin problems keep running next
 		# to the source as they always did.

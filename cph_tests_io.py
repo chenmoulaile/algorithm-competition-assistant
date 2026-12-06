@@ -17,6 +17,7 @@ import sublime_plugin
 from .core.cph_i18n import t
 from .core.cph_settings import load_all_tests, notify_io_error
 from .core.cph_tests_merge import merge_into_file
+from .core.cph_views import RUN_SOURCE, run_view_for
 
 
 SEPARATOR = re.compile(r'^[ \t]*[-=]{3,}[ \t]*$', re.M)
@@ -26,6 +27,12 @@ def _resolve_source_file(view):
 	"""Source file owning the tests, even when invoked from the -run panel."""
 	if view.file_name():
 		return view.file_name()
+	# The panel carries its source path; the name fallback below is only for
+	# panels from older sessions. Two main.cpp files used to resolve to
+	# whichever one the window listed first.
+	tagged = view.settings().get(RUN_SOURCE)
+	if tagged:
+		return tagged
 	name = view.name() or ''
 	if name.endswith(' -run'):
 		base = name[:-len(' -run')]
@@ -52,11 +59,9 @@ def _refresh_panel(view):
 	window = view.window()
 	if window is None or not view.file_name():
 		return
-	target = os.path.basename(view.file_name()) + ' -run'
-	for v in window.views():
-		if (v.name() or '') == target:
-			v.run_command('cph_test_manager', {'action': 'make_opd', 'load_session': True})
-			break
+	other = run_view_for(window, view.file_name())
+	if other is not None:
+		other.run_command('cph_test_manager', {'action': 'make_opd', 'load_session': True})
 
 
 def _merge_into_tests(file_name, new_tests):
@@ -190,7 +195,10 @@ class CphExportFailedTestsCommand(sublime_plugin.TextCommand):
 		failed = []
 		for index, test in enumerate(tests, 1):
 			verdict = str(test.get('verdict') or '').upper()
-			if verdict and verdict not in ('AC', 'WT', 'CP', 'CPD', 'JG', 'JGD', 'CMP'):
+			# SK is a manual stop, not a failure: exporting it polluted the
+			# failed set and later replays judged a non-result.
+			if verdict and verdict not in ('AC', 'SK', 'WT', 'CP', 'CPD',
+											'JG', 'JGD', 'CMP'):
 				failed.append((index, test, verdict))
 		if not failed:
 			sublime.status_message(t('export_failed_none'))
@@ -211,7 +219,8 @@ class CphExportFailedTestsCommand(sublime_plugin.TextCommand):
 		failed = []
 		for index, test in enumerate(tests, 1):
 			verdict = str(test.get('verdict') or '').upper()
-			if verdict and verdict not in ('AC', 'WT', 'CP', 'CPD', 'JG', 'JGD', 'CMP'):
+			if verdict and verdict not in ('AC', 'SK', 'WT', 'CP', 'CPD',
+											'JG', 'JGD', 'CMP'):
 				failed.append((index, test, verdict))
 		try:
 			if not os.path.isdir(target_dir):

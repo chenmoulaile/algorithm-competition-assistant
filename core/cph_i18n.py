@@ -587,6 +587,10 @@ STRINGS = {
         'zh': '编译配置：{profile}',
         'en': 'build profile: {profile}',
     },
+    'build_profile_fixed': {
+        'zh': '当前用的是自定义编译配置「{profile}」，Debug/Release 开关对它无效；请用 Build Profile 命令切换',
+        'en': 'the custom build profile "{profile}" is active; the Debug/Release switch does not apply to it - use the Build Profile command',
+    },
     'build_profile_current': {
         'zh': '当前使用',
         'en': 'active',
@@ -642,6 +646,11 @@ STRINGS = {
               '把该语言的 format_cmd 留空就不会再报',
         'en': 'auto-format on save failed: {reason}; if clang-format is not on '
               'PATH, leave that language\'s format_cmd empty to stop this',
+    },
+    'format_reload_skipped': {
+        'zh': '格式化结果已写入磁盘，但视图里还有未保存的修改，所以没有自动重载',
+        'en': 'the formatted file is on disk, but the view has unsaved changes, '
+              'so it was not reloaded',
     },
     'listener_start_failed_startup': {
         'zh': '启动时自动监听 Competitive Companion 失败（端口 {port}：{error}），'

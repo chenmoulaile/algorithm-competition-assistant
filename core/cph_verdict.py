@@ -523,7 +523,7 @@ def normalize_lines(s):
 _DIFF_CELL_BUDGET = 1000000
 
 
-def build_line_diff(expected, actual):
+def build_line_diff(expected, actual, max_ops=None):
     """Line-by-line diff between expected and actual output.
 
     Trailing whitespace of each line is ignored; trailing empty lines
@@ -536,6 +536,10 @@ def build_line_diff(expected, actual):
         kind '-' : line only exists in the expected output
         kind '+' : line only exists in the actual output
       total_lines is the number of lines of the longer side.
+
+    `max_ops` bounds the op list for a caller that only displays the first
+    few: a multi-megabyte mismatch otherwise allocates one tuple per line
+    just to throw all but 200 away.
     """
     exp = normalize_lines(expected)
     act = normalize_lines(actual)
@@ -572,10 +576,16 @@ def build_line_diff(expected, actual):
         for off in range(shared):
             if we[off] != wa[off]:
                 ops.append(('!=', head + off + 1, we[off], wa[off]))
+                if max_ops is not None and len(ops) >= max_ops:
+                    return ops, total
         for off in range(shared, len(we)):
             ops.append(('-', head + off + 1, we[off], ''))
+            if max_ops is not None and len(ops) >= max_ops:
+                return ops, total
         for off in range(shared, len(wa)):
             ops.append(('+', head + off + 1, '', wa[off]))
+            if max_ops is not None and len(ops) >= max_ops:
+                return ops, total
         return ops, total
 
     # Imported here: difflib costs ~29 ms of cold import and is only reached
@@ -591,10 +601,14 @@ def build_line_diff(expected, actual):
                 e = we[i1 + off] if i1 + off < i2 else ''
                 a = wa[j1 + off] if j1 + off < j2 else ''
                 ops.append(('!=', head + i1 + off + 1, e, a))
+                if max_ops is not None and len(ops) >= max_ops:
+                    return ops, total
         elif tag == 'delete':
             for k in range(i1, i2):
                 ops.append(('-', head + k + 1, we[k], ''))
         elif tag == 'insert':
             for k in range(j1, j2):
                 ops.append(('+', head + k + 1, '', wa[k]))
+        if max_ops is not None and len(ops) >= max_ops:
+            return ops, total
     return ops, total

@@ -14,6 +14,7 @@ stderr）、监听行为（目标模式、自动监听、日志）、对拍（�
 置"，这里改。
 """
 
+import math
 import os
 
 import sublime
@@ -61,6 +62,10 @@ def _number(text, current):
 	try:
 		value = float(text)
 	except (TypeError, ValueError):
+		value = None
+	# inf/nan parse as floats but crash int(): int(inf) raises OverflowError,
+	# int(nan) ValueError. They are not numbers a setting can hold.
+	if value is None or not math.isfinite(value):
 		sublime.status_message('%s: %s' % (t('opt_number_kept', value=current),
 										   repr(text)))
 		return None

@@ -440,7 +440,17 @@ def is_safe_io_filename(name):
 	if any(ord(ch) < 32 for ch in name):
 		return False
 	drive, unused = ntpath.splitdrive(name)
-	return not drive and os.path.basename(name) == name
+	if drive or os.path.basename(name) != name:
+		return False
+	# Windows reserved device names: opening "CON.in" talks to the console
+	# instead of creating a file, so a file-IO problem named CON silently
+	# read/wrote the wrong thing.
+	stem = name.split('.')[0].upper()
+	if stem in ('CON', 'PRN', 'AUX', 'NUL') or (
+			stem[:3] in ('COM', 'LPT') and stem[3:].isdigit()
+			and 1 <= int(stem[3:]) <= 9):
+		return False
+	return True
 
 
 def get_problem_io(file_name):

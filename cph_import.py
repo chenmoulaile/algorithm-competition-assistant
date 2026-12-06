@@ -396,8 +396,11 @@ class CphImportTestsCommand(sublime_plugin.TextCommand):
             return
 
         in_files = []
+        # glob.escape: a directory named "P1000 [easy]" is a literal path,
+        # not a character class, and used to match nothing (or the wrong dir).
         for pattern in ['*.in', '*.in.txt']:
-            in_files.extend(glob.glob(os.path.join(selected_path, pattern)))
+            in_files.extend(glob.glob(os.path.join(glob.escape(selected_path),
+                                                  pattern)))
 
         # Also accept one-case cph-ng/OJ directories that use in.txt instead
         # of numbered *.in files.

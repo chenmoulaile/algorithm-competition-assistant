@@ -20,8 +20,10 @@ import sublime
 import sublime_plugin
 
 from .core.cph_i18n import t
-from .core.cph_settings import (get_settings, get_tests_file_path,
+from .core.cph_settings import (get_settings, primary_tests_path,
                                 PACKAGE_NAME, base_name, package_name)
+from .core.cph_checker import config as checker_config
+from .core.cph_interactive import config as interactor_config
 from .core.cph_resources import read_resource
 from .core.cph_state import plugin_version
 
@@ -75,6 +77,28 @@ def _startupinfo():
 	return info
 
 
+def _kill_probe_tree(proc):
+	"""Kill a probe and everything it spawned, without blocking for long."""
+	import subprocess
+	try:
+		if sublime.platform() == 'windows':
+			subprocess.Popen(
+				['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+				stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+				startupinfo=_startupinfo()).wait(timeout=5)
+			return
+		import os as _os
+		import signal as _signal
+		_os.killpg(_os.getpgid(proc.pid), _signal.SIGKILL)
+		return
+	except Exception:
+		pass
+	try:
+		proc.kill()
+	except Exception:
+		pass
+
+
 def _run_capture(args, cwd=None, timeout=90):
 	"""Run one probe command. Returns (returncode, decoded output).
 
@@ -86,20 +110,24 @@ def _run_capture(args, cwd=None, timeout=90):
 	legitimately carry shell syntax, so that one keeps a shell.
 	"""
 	import subprocess
+	# Own process group/session so a probe timeout can take the shell AND the
+	# compiler it started down; proc.kill() alone left the compiler running.
+	kwargs = {}
+	if sublime.platform() == 'windows':
+		kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
+	else:
+		kwargs['start_new_session'] = True
 	try:
 		proc = subprocess.Popen(args, shell=isinstance(args, str),
 							stdout=subprocess.PIPE,
 							stderr=subprocess.STDOUT, cwd=cwd,
-							startupinfo=_startupinfo())
+							startupinfo=_startupinfo(), **kwargs)
 	except Exception as e:
 		return None, '%s' % e
 	try:
 		out = proc.communicate(timeout=timeout)[0]
 	except subprocess.TimeoutExpired:
-		try:
-			proc.kill()
-		except Exception:
-			pass
+		_kill_probe_tree(proc)
 		return None, 'timed out after %ds' % timeout
 	if out is None:
 		return proc.returncode, ''
@@ -341,8 +369,11 @@ def _our_listener_running():
 
 
 def _check_tests_path(file_name):
-	"""Can we write test data next to the source file? No side effects."""
-	path_to_use = get_tests_file_path(file_name)
+	"""Can we write test data where the plugin will actually put it? No side effects."""
+	# primary_tests_path honours tests_relative_dir / tests_folder_name (and an
+	# existing sidecar); get_tests_file_path ignored both, so doctor checked
+	# source_dir/foo.cpp_tests while the run wrote tests/foo.cpp_tests.
+	path_to_use = primary_tests_path(file_name, create=False)
 	if not path_to_use:
 		return False, 'n/a'
 	directory = os.path.dirname(path_to_use)
@@ -539,14 +570,30 @@ class CphDoctorCommand(sublime_plugin.TextCommand):
 			configured = (entry.get(key) or '').strip()
 			if not configured:
 				continue
-			full = configured if os.path.isabs(configured) \
-				else os.path.join(base, configured)
-			exists = os.path.exists(full)
+			# Resolve exactly like the runner does: "python checker.py" is a
+			# command, and a path with spaces is still a path. Doctor used to
+			# treat the whole value as a file name and reported a working
+			# command-style checker as missing.
+			cfg = None
+			if file_name:
+				if key == 'checker':
+					cfg = checker_config([entry], file_name)
+				else:
+					cfg = interactor_config([entry], file_name)
+			path = (cfg or {}).get('path')
+			if path:
+				shown = path
+				if (cfg or {}).get('command'):
+					shown = ' '.join(cfg['command'])
+			else:
+				shown = configured if os.path.isabs(configured) \
+					else os.path.join(base, configured)
+			exists = bool(path) and os.path.exists(path)
 			label = t('doctor_checker') if key == 'checker' else t('doctor_interactor')
 			out.append(('%s (%s)' % (key, label),
 						'ok  ' if exists else 'FAIL',
-						full if exists
-						else '%s (%s)' % (full, t('doctor_missing_file'))))
+						shown if exists
+						else '%s (%s)' % (shown, t('doctor_missing_file'))))
 		return out
 
 	def _probe_tools(self, view, run_settings):

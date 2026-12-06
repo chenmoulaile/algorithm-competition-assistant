@@ -71,6 +71,30 @@ def config(run_settings, file):
 			if not interactor:
 				return None
 			src_dir = os.path.dirname(os.path.abspath(file))
+			# Existence decides path vs command: an interactor under a
+			# directory with a space is still one path, and splitting it first
+			# ran a different file (or reported interactor_missing).
+			direct = interactor if os.path.isabs(interactor) else os.path.join(src_dir, interactor)
+			if not os.path.isfile(direct):
+				try:
+					tokens = shlex.split(interactor)
+				except ValueError:
+					tokens = []
+				if len(tokens) == 1:
+					candidate = (tokens[0] if os.path.isabs(tokens[0])
+								 else os.path.join(src_dir, tokens[0]))
+					if os.path.isfile(candidate):
+						direct = candidate
+			if os.path.isfile(direct):
+				path = os.path.normpath(direct)
+				return {
+					'path': path,
+					'dir': os.path.dirname(path),
+					'name': os.path.splitext(os.path.basename(path))[0],
+					'compile_cmd': entry.get('interactor_compile_cmd') or DEFAULT_COMPILE_CMD,
+					'time_limit_ms': entry.get('interactor_time_limit_ms') or 20000,
+					'command': None,
+				}
 			# A value with a space is a COMMAND ("python interactor.py").
 			if ' ' in interactor:
 				# shlex (not str.split) so a quoted path with spaces survives;
@@ -205,7 +229,8 @@ def _write(path, text):
 
 
 def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
-			 cwd=None, cancel=None, register_kill=None, wall_time_limit_ms=None):
+			 cwd=None, cancel=None, register_kill=None, wall_time_limit_ms=None,
+			 memory_limit_mb=None):
 	"""Run one interaction and return a result dict.
 
 	Same shape as cph_parallel._run_one so the panel code can be shared:
@@ -248,6 +273,14 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 		solution.set_separate_stderr(True)
 		if time_limit_ms:
 			solution.set_time_limit(time_limit_ms)
+		if memory_limit_mb:
+			# set_time_limit only stores the number; the watchdog below is
+			# what enforces it. Same for memory: the sampler has to know the
+			# limit before the process starts.
+			try:
+				solution.set_memory_limit(memory_limit_mb)
+			except Exception:
+				pass
 		if register_kill is not None:
 			register_kill(solution.terminate)
 
@@ -365,13 +398,30 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 		# interactor has its own (default 20s) budget for the dialogue.
 		limit_s = float(wall_time_limit_ms or time_limit_ms or 10000) / 1000.0
 		deadline = started + limit_s + _GRACE_SECONDS
+		# The solution's OWN limit, enforced separately: set_time_limit only
+		# stores the number and the interactor's wall clock is much wider, so
+		# a solution that ran 3x over its limit could still be judged AC.
+		solution_deadline = None
+		if time_limit_ms:
+			solution_deadline = started + float(time_limit_ms) / 1000.0 + _GRACE_SECONDS
 		timed_out = False
+		solution_timed_out = False
 		cancelled = False
 		while True:
 			if interactor.poll() is not None and solution.is_stopped() is not None:
 				break
 			if cancel is not None and cancel.is_set():
 				cancelled = True
+				break
+			if (solution_deadline is not None
+					and time.monotonic() > solution_deadline
+					and solution.is_stopped() is None):
+				solution_timed_out = True
+				try:
+					solution.terminate()
+				except Exception:
+					pass
+				_reap(interactor)
 				break
 			if time.monotonic() > deadline:
 				timed_out = True
@@ -409,6 +459,12 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 		solution_code = solution.is_stopped()
 		if cancelled:
 			verdict = 'skipped'
+		elif solution_timed_out:
+			# Our watchdog killed the solution at its own limit; a crash
+			# signature in stderr keeps the more specific RE.
+			verdict = ('runtime_error'
+					   if looks_like_crash(solution_err or solution_output)
+					   else 'time_limit_exceed')
 		elif timed_out:
 			verdict = ('runtime_error'
 					   if looks_like_crash(solution_err or solution_output)
@@ -435,6 +491,13 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 					and (solution_code not in (None, 0)
 						 or looks_like_crash(solution_err))):
 				verdict = 'runtime_error'
+		# Peak memory counts even when the interactor said AC: a solution
+		# over the limit was not accepted by the judge either.
+		if (memory_limit_mb and memory is not None
+				and memory > memory_limit_mb
+				and verdict in ('accepted', 'presentation_error',
+								'partially_correct')):
+			verdict = 'memory_limit_exceed'
 
 		result.update(
 			rtcode=code, stdout=solution_output, stderr=solution_err,

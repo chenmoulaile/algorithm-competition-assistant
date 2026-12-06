@@ -331,20 +331,25 @@ def _div_class_kind(region):
 
 def _text_kind(region):
 	text = strip_tags(region).lower()
-	for key in _INPUT_KEYS:
-		if key in text:
-			return 'input'
-	for key in _OUTPUT_KEYS:
-		if key in text:
-			return 'output'
+	has_input = any(key in text for key in _INPUT_KEYS)
+	has_output = any(key in text for key in _OUTPUT_KEYS)
+	if has_input and has_output:
+		# One label covering both sections ("Sample Input / Sample Output"):
+		# the following two <pre> blocks are input then output.
+		return 'both'
+	if has_input:
+		return 'input'
+	if has_output:
+		return 'output'
 	return None
 
 
 def _classify(region):
 	kind = _div_class_kind(region)
-	if kind is None:
-		kind = _text_kind(region)
-	return kind
+	text_kind = _text_kind(region)
+	if text_kind == 'both':
+		return 'both'
+	return kind if kind is not None else text_kind
 
 
 def extract_samples(html):
@@ -375,8 +380,20 @@ def extract_samples(html):
 		pairs = []
 		pending_input = None
 		classified_any = False
+		# Only a label that named BOTH sections turns on alternation: the
+		# blocks after it carry no label of their own. A normal page keeps
+		# ignoring unlabeled blocks, as before.
+		alternate = False
 		for block in blocks:
 			kind = block['kind']
+			if kind == 'both':
+				# The label belongs to THIS block: it is the input and the
+				# next unlabeled one is the output.
+				classified_any = True
+				alternate = True
+				kind = 'input'
+			elif kind is None and alternate:
+				kind = 'output' if pending_input is not None else 'input'
 			if kind is not None:
 				classified_any = True
 			if kind == 'input':

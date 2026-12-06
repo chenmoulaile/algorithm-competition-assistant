@@ -607,6 +607,12 @@ def main():
     check('an inserted trailing line is still an insert op',
           insert_diff == [('+', 3, '', '3')], str(insert_diff))
 
+    capped_diff, _ = verdict.build_line_diff(
+        '\n'.join('e%d' % i for i in range(1500)),
+        '\n'.join('a%d' % i for i in range(1500)), max_ops=7)
+    check('the diff builder honours the display cap',
+          len(capped_diff) == 7, str(len(capped_diff or [])))
+
     check('the diff cell budget is a named constant',
           '_DIFF_CELL_BUDGET' in verdict_src and 'autojunk=False' in verdict_src,
           'guards must stay visible in the source')
@@ -3184,6 +3190,11 @@ def main():
 
     print('== settings panels: the JSON-only switches, one keystroke away ==')
     opts = importlib.import_module(pkg + '.cph_options')
+    check('an inf/nan panel answer keeps the old value instead of crashing',
+          opts._number('inf', 3) is None
+          and opts._number('nan', 3) is None
+          and opts._number('1e400', 3) is None
+          and opts._number('2.5', 3) == 2.5)
     store = fake_sublime.Settings({})
     saved_load = fake_sublime.load_settings
     saved_save = fake_sublime.save_settings
@@ -3617,6 +3628,11 @@ def main():
             attempts.append(cmd)
             if '-std=c++17' in cmd:
                 return (1, EXPECTED)
+            # A successful compile leaves its artifact behind; compile() now
+            # treats "exit 0 but no -o file" as a failure.
+            created = os.path.join(pm_dir, 'm.exe')
+            if not os.path.exists(created):
+                io.open(created, 'wb').close()
             return (0, '')
 
         real_popen = pm._popen_compile
@@ -5763,6 +5779,10 @@ def main():
           html_mod.problem_title(page))
     check('an empty statement is reported, not guessed',
           html_mod.extract_samples('') == [])
+    check('one label naming both sample sections still pairs the blocks',
+          html_mod.extract_samples(
+              '<p>Sample Input / Sample Output</p><pre>1 2</pre><pre>3</pre>')
+          == [('1 2', '3')])
 
     # --- the status bar says something even without a title ----------------
     # problem_title() needs a <title> or an <h1>; a self-hosted judge may have
@@ -6364,6 +6384,10 @@ def main():
                                    r'C:\\temp\\out', 'file.txt:stream',
                                    'folder/out', 'folder\\out', '')),
           'unsafe file names must never be joined to the run sandbox')
+    check('Windows device names are refused as file-IO names',
+          not any(_settings_hardening.is_safe_io_filename(name)
+                  for name in ('CON.in', 'aux.out', 'COM1.txt', 'lpt9.in'))
+          and _settings_hardening.is_safe_io_filename('conifer.in'))
 
     _build_mode_hardening = importlib.import_module(pkg + '.core.cph_build_mode')
     _debug_ofast = _build_mode_hardening.transform(
@@ -6766,7 +6790,7 @@ def main():
           and 'replay as _replay_under_gdb' in pm_src)
     check('the panel asks the run manager for the user frame',
           'def _replay_crash(' in tm_src
-          and 'crash_location = _replay_crash(' in tm_src)
+          and 'self._replay_crash_async(' in tm_src)
     # The RE branch must prefer the replay even when the program's own output
     # already named something: that something is the libstdc++ header.
     check('a libstdc++ frame is replaced by the user frame',
@@ -9397,6 +9421,28 @@ def main():
     finally:
         shutil.rmtree(_mt_tmp, ignore_errors=True)
 
+    # A helper path may contain spaces (C:\Users\My Name\...). It is still a
+    # path; splitting it first ran a different file or said checker_missing.
+    _space_tmp = _tempfile.mkdtemp(prefix='cph space ')
+    try:
+        _space_src = os.path.join(_space_tmp, 'main.cpp')
+        _space_checker = os.path.join(_space_tmp, 'my checker.cpp')
+        open(_space_checker, 'w').close()
+        _cfg_c = _cs.config(
+            [{'extensions': ['cpp'], 'checker': _space_checker}], _space_src)
+        _cfg_i = _ci.config(
+            [{'extensions': ['cpp'], 'interactor': _space_checker}], _space_src)
+        check('a checker path with spaces is a path, not a command',
+              _cfg_c is not None and _cfg_c['command'] is None
+              and os.path.normcase(_cfg_c['path']) == os.path.normcase(_space_checker),
+              repr(_cfg_c and (_cfg_c['command'], _cfg_c['path'])))
+        check('an interactor path with spaces is a path, not a command',
+              _cfg_i is not None and _cfg_i['command'] is None
+              and os.path.normcase(_cfg_i['path']) == os.path.normcase(_space_checker),
+              repr(_cfg_i and (_cfg_i['command'], _cfg_i['path'])))
+    finally:
+        shutil.rmtree(_space_tmp, ignore_errors=True)
+
     # --- P6: a cache hit must not hide a missing artifact ------------------
     _art_tmp = _tempfile.mkdtemp(prefix='cph_cache_')
     try:
@@ -9948,6 +9994,17 @@ def main():
         check("a different problem's panel is left alone",
               _other_run not in _mine)
 
+        _twin = _sub.View(settings={'cph_run_view': True,
+                                    'cph_run_source': 'D:/q/main.cpp'})
+        _twin.set_name('main.cpp -run')
+        _w._views.append(_twin)
+        check('run_view_for picks a panel by full path, not by basename',
+              views_mod.run_view_for(_w, 'D:/p/main.cpp') is _run
+              and views_mod.run_view_for(_w, 'D:/q/main.cpp') is _twin
+              and views_mod.run_view_for(_w, 'D:/r/main.cpp') is None,
+              repr([v.settings().get('cph_run_source')
+                    for v in (_run, _twin)]))
+
         views_mod.close_views(_mine)
         check('those views are actually closed',
               all(not v.is_valid() for v in (_run, _det, _edt))
@@ -9958,6 +10015,13 @@ def main():
         _w2.set_sidebar_visible = lambda visible: setattr(_w2, '_sidebar', visible)
         _p = _sub.View(settings={'cph_run_view': True})
         _w2._views.append(_p)
+
+        class _DirtyEditView(_sub.View):
+            def is_dirty(self):
+                return True
+
+        _dirty = _DirtyEditView(settings={'cph_edit_view': True})
+        _w2._views.append(_dirty)
         _saved_windows = _sub.windows
         _sub.windows = lambda: [_w2]
         try:
@@ -9970,6 +10034,8 @@ def main():
               and (getattr(_w2, '_layout_set', {}) or {}).get('cols') == [0, 1],
               repr((_p.is_valid(), getattr(_w2, '_sidebar', None),
                     getattr(_w2, '_layout_set', None))))
+        check('exit cleanup keeps an unsaved edit tab open',
+              _dirty.is_valid())
 
     check('the entry point closes plugin views on unload',
           'cleanup_on_exit()' in _unload_src)

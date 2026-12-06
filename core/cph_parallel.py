@@ -55,7 +55,7 @@ def _replay_crash(manager, source_file, stdin_text, time_limit_ms):
 
 def _run_one(make_manager, input_text, expected, time_limit_ms, memory_limit_mb,
              float_tolerance, regard_pe_as_ac, judge=None, cancel=None,
-             on_manager=None):
+             on_manager=None, ignore_stderr=True):
     """Run one test in this thread. Never raises: errors become a result.
 
     `cancel` is an optional threading.Event owned by the run panel, and
@@ -89,7 +89,11 @@ def _run_one(make_manager, input_text, expected, time_limit_ms, memory_limit_mb,
             # Cancelled between the check above and the spawn: do not start.
             result['verdict'] = get_verdict('skipped')
             return result
-        manager.set_separate_stderr(True)
+        # Same meaning as the setting: true keeps stderr apart (and out of the
+        # comparison); false lets it merge into stdout, exactly like the
+        # serial manager. Always separating here made ignore_stderr=false
+        # behave differently in the two modes.
+        manager.set_separate_stderr(bool(ignore_stderr))
         if time_limit_ms:
             manager.set_time_limit(time_limit_ms)
         if memory_limit_mb:
@@ -117,8 +121,13 @@ def _run_one(make_manager, input_text, expected, time_limit_ms, memory_limit_mb,
         # feeding itself needs the watchdog already in place - the old order
         # (insert first, deadline second) parked the whole batch in running
         # forever on exactly that input.
-        limit_s = float(time_limit_ms or 10000) / 1000.0
-        deadline = started + limit_s + _GRACE_SECONDS
+        # No configured limit means no deadline, like the serial path (its
+        # watchdog only arms when get_time_limit_ms() is truthy). The old
+        # `or 10000` silently invented a 10 s limit: the same binary could be
+        # AC at 12 s serial and TLE in parallel.
+        deadline = None
+        if time_limit_ms:
+            deadline = started + float(time_limit_ms) / 1000.0 + _GRACE_SECONDS
         if input_text:
             def _feed():
                 try:
@@ -184,15 +193,18 @@ def _run_one(make_manager, input_text, expected, time_limit_ms, memory_limit_mb,
                     except Exception:
                         pass
                     break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    killed = True
-                    try:
-                        manager.terminate()
-                    except Exception:
-                        pass
-                    break
-                if waiter(min(remaining, 0.1)) is not None:
+                wait_s = 0.1
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        killed = True
+                        try:
+                            manager.terminate()
+                        except Exception:
+                            pass
+                        break
+                    wait_s = min(remaining, 0.1)
+                if waiter(wait_s) is not None:
                     # Reap and stamp: is_stopped() sees the reaped child and
                     # records exit_time with no extra delay.
                     manager.is_stopped()
@@ -206,7 +218,7 @@ def _run_one(make_manager, input_text, expected, time_limit_ms, memory_limit_mb,
                     except Exception:
                         pass
                     break
-                if time.monotonic() > deadline:
+                if deadline is not None and time.monotonic() > deadline:
                     killed = True
                     try:
                         manager.terminate()
@@ -355,7 +367,8 @@ def _run_one(make_manager, input_text, expected, time_limit_ms, memory_limit_mb,
 def run_batch(make_manager, cases, workers=4, time_limit_ms=None,
               memory_limit_mb=None, float_tolerance=0, regard_pe_as_ac=False,
               on_done=None, on_progress=None, judge=None,
-              case_runner=None, cancel=None, on_manager=None):
+              case_runner=None, cancel=None, on_manager=None,
+              ignore_stderr=True):
     """Judge every case in `cases` concurrently.
 
     `cases` is a list of (input_text, expected_output) pairs.
@@ -405,7 +418,8 @@ def run_batch(make_manager, cases, workers=4, time_limit_ms=None,
                 results[index] = _run_one(
                     make_manager, input_text, expected, time_limit_ms,
                     memory_limit_mb, float_tolerance, regard_pe_as_ac, judge,
-                    cancel=cancel, on_manager=on_manager)
+                    cancel=cancel, on_manager=on_manager,
+                    ignore_stderr=ignore_stderr)
             report()
 
     def supervise():

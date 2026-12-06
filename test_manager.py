@@ -474,6 +474,10 @@ def _squash_ws(s):
 	if cached is not None:
 		return cached
 	result = ''.join(s.split())
+	if len(s) > _SQUASH_MEMO_MAX_BYTES:
+		# One entry larger than the whole budget: caching it would blow the
+		# cap that the eviction below is supposed to enforce.
+		return result
 	if _squash_memo_bytes[0] + len(s) > _SQUASH_MEMO_MAX_BYTES:
 		_squash_memo.clear()
 		_squash_memo_bytes[0] = 0
@@ -744,6 +748,17 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 				if restored:
 					self.verdict = restored
 					self.verdict_name = restored['name']
+				self.message = _clean_newlines(prop.get('message', ''))
+				self.crash_line = prop.get('crash_line', '')
+				self.crash_path = prop.get('crash_path', '')
+				try:
+					self.crash_lineno = int(prop.get('crash_lineno') or 0)
+				except (TypeError, ValueError):
+					self.crash_lineno = 0
+				if prop.get('rtcode') is not None:
+					# Restoring '0' for a saved RE re-showed accept/decline
+					# on a card that never produced a usable answer.
+					self.rtcode = str(prop.get('rtcode'))
 
 		def add_correct_answer(self, answer):
 			self.correct_answers.add(answer.lstrip().rstrip())
@@ -1037,10 +1052,13 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 				expected=expected,
 				expected_label=expected_label,
 				expected_display=expected_display,
-				stdout=escape_html(self.stdout),
-				stderr=escape_html(self.stderr),
+				# A phantom renders one huge minihtml block: an 8 MB stdout
+				# froze the detail page even though the sample sections were
+				# already capped.
+				stdout=escape_html(_large_sample_preview(self.stdout)),
+				stderr=escape_html(_large_sample_preview(self.stderr)),
 				stderr_display=stderr_display,
-				message=escape_html(self.message),
+				message=escape_html(_large_sample_preview(self.message)),
 				message_display=message_display,
 				test_label=t('test_label'),
 				actual_output_label=t('actual_output'),
@@ -1063,6 +1081,15 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 				d['uncorrect_answers'] = list(self.uncorrect_answers)
 			if self.verdict:
 				d['verdict'] = self.verdict['name']
+				d['rtcode'] = self.rtcode
+			if self.message:
+				d['message'] = self.message
+			if self.crash_line:
+				d['crash_line'] = self.crash_line
+			if self.crash_path:
+				d['crash_path'] = self.crash_path
+			if self.crash_lineno:
+				d['crash_lineno'] = self.crash_lineno
 			if self.runtime != '-':
 				d['runtime'] = self.runtime
 			if self.memory != '-':
@@ -2501,6 +2528,7 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 						make_manager, exe, input_text, expected,
 						time_limit_ms, cwd=cfg.get('dir'),
 						wall_time_limit_ms=cfg['time_limit_ms'],
+						memory_limit_mb=memory_limit_mb,
 						cancel=cancel,
 						register_kill=tester.add_batch_kill)
 
@@ -2533,7 +2561,10 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 					tester, epoch, cancel, results),
 			on_progress=_progress,
 			judge=checker_hook, case_runner=case_runner,
-			cancel=cancel, on_manager=tester.add_batch_manager)
+			cancel=cancel, on_manager=tester.add_batch_manager,
+			# The parallel judge must read stderr the same way the serial one
+			# does; it used to force separate stderr regardless of the setting.
+			ignore_stderr=bool(settings.get('ignore_stderr', True)))
 
 	def _finish_parallel_batch(self, tester, epoch, cancel, results):
 		"""Close a batch out on the main thread; drop results of a dead run."""
@@ -2978,7 +3009,11 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 		if not expected.strip():
 			lines.append(t('diff_no_expected'))
 		else:
-			ops, total = build_line_diff(expected, stdout)
+			# One past the display limit: enough to prove there is more and
+			# to keep the "truncated" notice, without building every op of a
+			# multi-megabyte mismatch.
+			ops, total = build_line_diff(expected, stdout,
+										 max_ops=_DETAIL_DIFF_LIMIT + 1)
 			if ops is None:
 				lines.append(t('diff_all_match', n=total))
 			elif same:
@@ -3809,6 +3844,57 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 		if not self.out_region_set:
 			self.out_region_set = True
 
+	def _apply_replayed_crash(self, test_id, location, from_verdict=None):
+		"""Main thread: write a gdb result into the card it belongs to."""
+		try:
+			if self.tester is None or test_id >= len(self.tester.tests):
+				return
+			if getattr(self.tester, 'proc_run', False) or getattr(
+					self.tester, 'batch_active', False):
+				# A newer run owns the panel regions now; do not repaint
+				# under it.
+				return
+			test = self.tester.tests[test_id]
+			crash_line = '%s:%d' % location
+			test.crash_line = crash_line
+			test.crash_path = location[0]
+			test.crash_lineno = location[1]
+			test.message = t_message('runtime_error_at', location=crash_line)
+			if from_verdict and (test.verdict or {}).get('name') == from_verdict:
+				test.set_verdict(get_verdict('runtime_error'))
+			sublime.status_message('[Algorithm Competition Assistant] '
+								   + t('runtime_error_at', location=crash_line))
+			self.update_configs(only_ids=[test_id])
+			self.memorize_tests()
+		except Exception as e:
+			print('[Algorithm Competition Assistant] replay update failed: %s' % e)
+
+	def _replay_crash_async(self, pm, source_file, stdin_text, time_limit_ms,
+						   epoch, test_id, from_verdict=None):
+		"""Run the gdb replay off the UI thread.
+
+		It waits up to 5 s for gdb, and it used to run inside on_stop - so
+		every TLE (and every RE that needed a frame) froze the editor. The
+		verdict is shown at once and upgraded to RE if the replay finds a
+		crash frame.
+		"""
+		def worker():
+			location = _replay_crash(pm, source_file, stdin_text, time_limit_ms)
+			if not location:
+				return
+
+			def deliver():
+				if epoch is not None and epoch != getattr(
+						self, 'tester_epoch', None):
+					return
+				self._apply_replayed_crash(test_id, location, from_verdict)
+
+			post_to_ui(deliver)
+
+		thread = threading.Thread(target=worker)
+		thread.daemon = True
+		thread.start()
+
 	def on_stop(self, rtcode, runtime, crash_line=None, epoch=None,
 				checker=None):
 		v = self.view
@@ -3885,14 +3971,13 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 				# reaped ~4.5s later (Windows Error Reporting on the abort
 				# path), so its assertion text never reaches us before the
 				# watchdog fires and every debug-mode crash came out as a TLE.
-				# Replaying under gdb catches the abort frame in ~0.35s.
-				crash_location = _replay_crash(
+				# Replaying under gdb catches the abort frame in ~0.35s - but
+				# it may wait up to 5 s, so it runs off the UI thread: TLE is
+				# shown at once and upgraded to RE if a frame comes back.
+				self._replay_crash_async(
 					pm, getattr(pm, 'file', None) or self.dbg_file, _inp,
-					time_limit_ms)
-				if crash_location:
-					verdict = get_verdict('runtime_error')
-				else:
-					verdict = get_verdict('time_limit_exceed')
+					time_limit_ms, epoch, test_id, from_verdict='TLE')
+				verdict = get_verdict('time_limit_exceed')
 		elif getattr(pm, 'terminated', False):
 			# stopped manually by the user -> not a real judge result
 			verdict = get_verdict('skipped')
@@ -3912,8 +3997,15 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 				float_tolerance=float_tolerance
 			)
 
-		verdict = apply_output_limit(verdict, getattr(pm, 'output_capped', False))
-		if getattr(pm, 'output_capped', False):
+		# The serial path clamps in Tester.__on_out (self.output_truncated) and
+		# never gives its ProcessManager an output limit, while the parallel
+		# path caps inside the manager (pm.output_capped). Judging only on the
+		# manager flag let a truncated serial output pass as AC when the real
+		# answer happened to start with the kept prefix.
+		output_capped = (getattr(pm, 'output_capped', False)
+						 or getattr(tester, 'output_truncated', False))
+		verdict = apply_output_limit(verdict, output_capped)
+		if output_capped:
 			notice = t_message('output_truncated_warn')
 			old_message = getattr(self.tester.tests[test_id], 'message', '') or ''
 			if notice not in old_message:
@@ -3958,9 +4050,10 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 			# is the only source of a line at all when the crash printed
 			# nothing. Skipped when the output already named their file.
 			if not _names_source(location, source_file):
-				_replayed = _replay_crash(pm, source_file, _inp, time_limit_ms)
-				if _replayed:
-					location = _replayed
+				# gdb can take seconds: leave the card as it is for now and
+				# fill the frame in when the replay returns.
+				self._replay_crash_async(pm, source_file, _inp, time_limit_ms,
+										 epoch, test_id)
 			if location:
 				crash_line = '%s:%d' % location
 				self.tester.tests[test_id].crash_line = crash_line
@@ -5566,6 +5659,10 @@ class CphViewTesterCommand(sublime_plugin.TextCommand):
 			create_new = False
 		else:
 			dbg_view = window.new_file()
+			# Tag it from birth: close_opds()/views_owned_by identify a panel
+			# by its source path, and the first panel used to stay untagged
+			# until make_opd ran on it.
+			tag_run_view(dbg_view, file_name)
 			self.tied_dbg = dbg_view
 			self.have_tied_dbg = True
 			create_new = True
@@ -5641,13 +5738,9 @@ class CphViewTesterCommand(sublime_plugin.TextCommand):
 		file_name = self.view.file_name()
 		if not file_name:
 			return
-		target = os.path.split(file_name)[-1] + ' -run'
-		for v in w.views():
-			if (v.name() or '') == target:
-				try:
-					v.close()
-				except Exception:
-					pass
+		# Full-path identity: another open main.cpp in a different folder has
+		# a panel with the same name and must not be closed with this one.
+		close_views(views_owned_by(w, file_name, self.view.id()))
 
 	def run(self, edit, action=None, clr_tests=False, text=None, sync_out=None, \
 			time_limit_ms=None, memory_limit_mb=None, \

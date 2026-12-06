@@ -24,6 +24,7 @@ from .core.cph_stats import (record_run, reset as stats_reset,
 from .core.cph_tests_merge import merge_tests
 from .core.cph_settings import (load_all_tests, save_tests, notify_io_error,
 								tests_lock)
+from .core.cph_views import run_view_for
 
 
 def _settings():
@@ -66,16 +67,14 @@ def _add_samples_to(view, pairs):
 		# that is not on disk. Name the file and the reason.
 		notify_io_error(file_name)
 		return 0
-	# Refresh an already-open run panel so the new tests show up.
-	window = view.window()
-	if window is not None:
-		target = os.path.basename(file_name) + ' -run'
-		for other in window.views():
-			if (other.name() or '') == target:
-				other.run_command('cph_test_manager',
-								  {'action': 'make_opd', 'load_session': True,
-								   'run_file': file_name})
-				break
+	# Refresh an already-open run panel so the new tests show up. Match by
+	# the panel's tagged source path: a second main.cpp in another folder
+	# has the same view name and would receive these samples instead.
+	other = run_view_for(view.window(), file_name)
+	if other is not None:
+		other.run_command('cph_test_manager',
+						  {'action': 'make_opd', 'load_session': True,
+						   'run_file': file_name})
 	sublime.status_message('[Algorithm Competition Assistant] '
 						   + t('fetch_added', n=len(entries), total=len(merged)))
 	return len(entries)
@@ -332,13 +331,10 @@ class CphBenchmarkCommand(sublime_plugin.TextCommand):
 			view.run_command('cph_test_manager', {'action': 'benchmark'})
 			return
 		file_name = view.file_name()
-		window = view.window()
-		if window is not None and file_name:
-			target = os.path.basename(file_name) + ' -run'
-			for other in window.views():
-				if (other.name() or '') == target:
-					other.run_command('cph_test_manager', {'action': 'benchmark'})
-					return
+		other = run_view_for(view.window(), file_name) if file_name else None
+		if other is not None:
+			other.run_command('cph_test_manager', {'action': 'benchmark'})
+			return
 		sublime.status_message('[Algorithm Competition Assistant] ' + t('benchmark_no_test'))
 
 

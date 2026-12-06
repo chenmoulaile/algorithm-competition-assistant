@@ -5,14 +5,13 @@ Algorithm Competition Assistant - 运行模式命令（跑完全部 / 只重跑�
 命令面板与快捷键上。
 """
 
-import os
-
 import sublime
 import sublime_plugin
 
 from .core.cph_build_mode import (MODE_DEBUG, MODE_RELEASE, get_mode, toggle as toggle_build_mode,
                                   profiles_for_file, get_profile, set_profile)
 from .core.cph_i18n import t
+from .core.cph_views import run_view_for
 
 #: Palette captions are strings (a menu caption is static JSON and can
 #: never follow the `language` setting), so they all start with the package
@@ -27,15 +26,8 @@ def _is_run_view(view):
 
 
 def _paired_run_view(view, file_name):
-	"""The '<name> -run' view of this source file, if it is open."""
-	window = view.window()
-	if window is None or not file_name:
-		return None
-	target = os.path.split(file_name)[-1] + ' -run'
-	for other in window.views():
-		if (other.name() or '') == target:
-			return other
-	return None
+	"""The run panel of this exact source file, if it is open."""
+	return run_view_for(view.window(), file_name)
 
 
 class _RunModeMixin(object):
@@ -168,6 +160,14 @@ class CphToggleBuildModeCommand(sublime_plugin.TextCommand):
 			mode = 'Debug' if get_profile(file_name) == 'Release' else 'Release'
 			set_profile(file_name, mode)
 			sublime.status_message(t('build_profile_now', profile=mode))
+		elif profiles:
+			# Custom profile set (e.g. Fast local / ASan): get_compile_cmd
+			# ignores the legacy Debug/Release transform for named profiles,
+			# so toggling would only change the label. Say that instead.
+			sublime.status_message(
+				'[Algorithm Competition Assistant] '
+				+ t('build_profile_fixed', profile=get_profile(file_name)))
+			return
 		else:
 			mode = toggle_build_mode(file_name)
 			if mode == MODE_DEBUG:

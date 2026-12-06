@@ -857,11 +857,20 @@ def _stop_listener():
         _listener['last_run'] = None
         with _seen_lock:
             _seen_problems_by_file.clear()
-    threading.Thread(target=server.shutdown, daemon=True).start()
-    try:
-        server.server_close()
-    except Exception:
-        pass
+    # shutdown() has to return before server_close(): closing the socket
+    # under serve_forever races the thread that is still using it, and the
+    # daemon thread was left to finish after the listener was already gone.
+    def _shutdown():
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+
+    threading.Thread(target=_shutdown, daemon=True).start()
     sublime.status_message(t('listener_stopped'))
 
 

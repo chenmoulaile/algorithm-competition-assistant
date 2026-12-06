@@ -70,7 +70,10 @@ def read_resource(rel_path, use_cache=True):
 		except Exception:
 			content = ''
 
-	if use_cache:
+	# Never cache a miss: a resource that failed to load once (a package
+	# still being installed, a transient zip read error) stayed '' for the
+	# rest of the session even after it became readable.
+	if use_cache and content:
 		_cache[rel_path] = content
 	return content
 

@@ -41,6 +41,40 @@ def tag_run_view(view, source_file):
         pass
 
 
+def run_view_for(window, source_file):
+    """The run panel of this exact source file, or None.
+
+    Identity is the tagged full path, never the view name: two open main.cpp
+    files in different folders both have a view called 'main.cpp -run', and
+    matching by name made them close, refresh and benchmark each other.
+    The '<basename> -run' name is only a fallback for panels left by older
+    sessions, which carry cph_run_view but no cph_run_source.
+    """
+    if window is None or not source_file:
+        return None
+    want = _norm(source_file)
+    legacy = os.path.basename(source_file) + ' -run'
+    fallback = None
+    try:
+        views = list(window.views())
+    except Exception:
+        return None
+    for view in views:
+        try:
+            s = view.settings()
+            if not s.get(RUN_FLAG):
+                continue
+            tagged = s.get(RUN_SOURCE)
+            if tagged:
+                if _norm(tagged) == want:
+                    return view
+            elif (view.name() or '') == legacy and fallback is None:
+                fallback = view
+        except Exception:
+            continue
+    return fallback
+
+
 def tag_detail_view(view, source_file, index):
     """Mark a view as a detail tab of this source."""
     try:
@@ -198,5 +232,24 @@ def cleanup_on_exit():
         views = plugin_views(window)
         if not views:
             continue
-        close_views(views)
+        keep = []
+        close = []
+        for view in views:
+            try:
+                # An edit tab is a scratch buffer: closing it on unload threw
+                # away whatever the user had typed but not yet saved.
+                if view.settings().get(EDIT_FLAG) and view.is_dirty():
+                    keep.append(view)
+                    continue
+            except Exception:
+                pass
+            close.append(view)
+        close_views(close)
+        if keep:
+            try:
+                window.focus_view(keep[0])
+            except Exception:
+                pass
+            print('[Algorithm Competition Assistant] kept %d unsaved edit '
+                  'view(s) open across unload' % len(keep))
         restore_layout(window)

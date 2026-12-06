@@ -13,6 +13,7 @@ import sublime
 import sublime_plugin
 import os
 import threading
+import time
 
 from .Modules.ProcessManager import ProcessManager
 from .core.cph_i18n import t
@@ -222,6 +223,10 @@ class _Session(object):
 				return
 			if self.closed:
 				return
+			# Past max_output_bytes read() returns '' immediately instead of
+			# blocking for more data, so this loop would spin a full core
+			# until the program exits. Yield like the parallel drain does.
+			time.sleep(0.01)
 
 
 class CphManualTerminalCommand(sublime_plugin.TextCommand):

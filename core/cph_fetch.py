@@ -11,6 +11,7 @@
 """
 
 import re
+import time
 
 from .cph_html import extract_samples, html_to_markdown, problem_title, strip_tags
 from .cph_i18n import t
@@ -80,12 +81,14 @@ def _fetch_timeout():
 	return value if value > 0 else DEFAULT_FETCH_TIMEOUT
 
 
-def _read_capped(response, limit):
+def _read_capped(response, limit, deadline=None):
 	"""Read the body in chunks, refusing pages heavier than limit bytes.
 
 	Raises _ResponseTooLarge as soon as one more byte would blow the cap:
 	nothing past it is downloaded or buffered, and the caller reports a
-	failure instead of handing back a truncated page.
+	failure instead of handing back a truncated page. `deadline` bounds the
+	whole download: urlopen's timeout only limits each blocking operation, so
+	a server dripping bytes forever could hold a fetch open indefinitely.
 	"""
 	chunks = []
 	total = 0
@@ -97,6 +100,8 @@ def _read_capped(response, limit):
 		if total > limit:
 			raise _ResponseTooLarge()
 		chunks.append(chunk)
+		if deadline is not None and time.monotonic() > deadline:
+			raise TimeoutError('fetch exceeded its total time budget')
 	return b''.join(chunks)
 
 
@@ -134,7 +139,8 @@ def fetch(url, timeout=None):
 		timeout = _fetch_timeout()
 	try:
 		with urllib.request.urlopen(request, timeout=timeout) as response:
-			raw = _read_capped(response, limit)
+			raw = _read_capped(response, limit,
+							   deadline=time.monotonic() + timeout)
 	except _ResponseTooLarge:
 		return '', t('fetch_response_too_large', limit=_format_bytes(limit))
 	except urllib.error.HTTPError as e:

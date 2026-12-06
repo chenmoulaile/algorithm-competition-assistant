@@ -22,6 +22,7 @@ import sublime_plugin
 
 from .core.cph_settings import get_settings, is_run_supported_ext
 from .core.cph_i18n import t
+from .core.cph_views import run_view_for
 
 
 def _hidden_startupinfo():
@@ -71,13 +72,9 @@ def _debounce_seconds(settings):
 
 
 def _run_view_of(window, file_name):
-	if window is None:
-		return None
-	target = os.path.basename(file_name) + ' -run'
-	for view in window.views():
-		if (view.name() or '') == target:
-			return view
-	return None
+	# Full path, not the view name: auto-run must not drive the panel of a
+	# same-named file in another folder.
+	return run_view_for(window, file_name)
 
 
 def _start_run(view, settings, file_name):
@@ -161,10 +158,20 @@ def _format_file(view, entry, file_name, on_done=None):
 				return
 			if after != before:
 				def reload_view():
-					if view.is_valid():
-						# The buffer is clean (we just saved), so reverting only
-						# picks up the formatter's changes.
-						view.run_command('revert')
+					if not view.is_valid():
+						return
+					if view.is_dirty():
+						# The user kept typing while the formatter ran:
+						# revert would roll the buffer back to disk and drop
+						# those edits. The formatted file is already saved;
+						# say so instead of losing work.
+						sublime.status_message(
+							'[Algorithm Competition Assistant] '
+							+ t('format_reload_skipped'))
+						return
+					# The buffer is clean (we just saved), so reverting only
+					# picks up the formatter's changes.
+					view.run_command('revert')
 				sublime.set_timeout(reload_view, 0)
 		except Exception as e:
 			print('[Algorithm Competition Assistant] format failed: %s' % e)

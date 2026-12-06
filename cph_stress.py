@@ -75,6 +75,19 @@ def _new_session(user_file, std_file, gen_file, time_limit, max_rounds,
         'stress_view_id': view_id,
     }
     if view_id is not None:
+        # Never overwrite a live session on the same page: the old worker
+        # would keep running with no entry left to stop it (an orphan holding
+        # its .exe on Windows). Same source file is guaranteed by the page
+        # identity, so a live one here is a bug or a race - stop it first.
+        old = _sessions.get(view_id)
+        if old is not None and old is not sess:
+            old['stop_requested'] = True
+            proc = old.get('current_proc')
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
         _sessions[view_id] = sess
         register_stress_view(view_id, user_file=user_file)
     return sess
@@ -518,20 +531,39 @@ def _pick_file(window, start_dir, title, candidates, on_done, ask=False):
     _open_file_dialog(window, start_dir, title, on_done)
 
 
-def _open_stress_view(view, user_file):
-    """Open (or reuse) the stress page of this exact source file.
+#: Setting carrying the full source path on a stress page. Without it two
+#: open main.cpp files shared one page: the second run cleared the first one's
+#: output and overwrote its session, leaving the old worker unstoppable.
+STRESS_SOURCE = 'cph_stress_source'
 
-    The page is matched by its full name '<basename> -stress', so starting a
-    stress test for another file opens another page instead of hijacking the
-    one that is already open - several files can be tested at once.
-    """
+
+def _stress_tag(view):
+    try:
+        return view.settings().get(STRESS_SOURCE)
+    except Exception:
+        return None
+
+
+def _open_stress_view(view, user_file):
+    """Open (or reuse) the stress page of this exact source file."""
     window = view.window()
     wanted = os.path.basename(user_file) + ' -stress'
+    want = os.path.normcase(os.path.abspath(user_file))
     stress_view = None
     for v in window.views():
-        if v.name() == wanted:
-            stress_view = v
-            break
+        tagged = _stress_tag(v)
+        if tagged:
+            if os.path.normcase(tagged) == want:
+                stress_view = v
+                break
+        elif v.name() == wanted:
+            # Legacy page from an older session (no tag). Reuse it only when
+            # its session is absent or really belongs to this file.
+            sess = _sessions.get(v.id())
+            if sess is None or os.path.normcase(
+                    sess.get('user_file') or '') == want:
+                stress_view = v
+                break
 
     if stress_view is None:
         stress_view = window.new_file()
@@ -540,6 +572,11 @@ def _open_stress_view(view, user_file):
         stress_view.run_command('set_setting', {'setting': 'word_wrap', 'value': True})
         stress_view.run_command('set_setting', {'setting': 'fold_buttons', 'value': False})
         stress_view.run_command('set_setting', {'setting': 'line_numbers', 'value': False})
+    try:
+        stress_view.settings().set(STRESS_SOURCE,
+                                   os.path.normcase(os.path.abspath(user_file)))
+    except Exception:
+        pass
 
     window.focus_view(stress_view)
     stress_view.run_command('select_all')
@@ -1518,6 +1555,9 @@ def _run_stress_loop(sess):
         round_count = 0
         compared = 0
         gen_timeouts = 0
+        # Streak vs total: gen_timeouts resets after every healthy round (it
+        # guards "3 in a row"), so the summary that read it always said 0.
+        gen_timeouts_total = 0
         tle_hint_shown = False
         for round_count in range(1, max_rounds + 1):
             if sess['stop_requested']:
@@ -1560,6 +1600,7 @@ def _run_stress_loop(sess):
                 break
             if gen_tle:
                 gen_timeouts += 1
+                gen_timeouts_total += 1
                 sublime.set_timeout(
                     lambda r=round_count, l=generator_limit: _append_stress(sess, 
                         '[Algorithm Competition Assistant] ' + t('stress_generator_tle', round=r, limit=l) + '\n'), 0)
@@ -1724,7 +1765,7 @@ def _run_stress_loop(sess):
         # same sentence as one where all 100 did real work. One summary line
         # makes the difference visible without reading the whole panel.
         sublime.set_timeout(
-            lambda r=round_count, c=compared, gt=gen_timeouts: _append_stress(sess, 
+            lambda r=round_count, c=compared, gt=gen_timeouts_total: _append_stress(sess, 
                 '[Algorithm Competition Assistant] ' + t('stress_summary', rounds=r, compared=c, timeouts=gt) + '\n'
             ), 0)
         # Always say the run is over: a panel that just stopped growing is
@@ -1817,7 +1858,7 @@ def _save_counterexample(sess, inp, answer, crash=False):
             return '\n[Algorithm Competition Assistant] ' + \
                 t('stress_counterexample_too_big', size=size, limit=limit) + '\n'
         with tests_lock():
-            merged, _conflicts = merge_tests(load_all_tests(user_file), [{
+            merged, conflicts = merge_tests(load_all_tests(user_file), [{
                 'test': inp,
                 'correct_answers': [answer] if answer else [],
                 # Keep the generator seed with the counterexample so
@@ -1825,7 +1866,13 @@ def _save_counterexample(sess, inp, answer, crash=False):
                 'seed': sess.get('current_seed')}])
             saved = save_tests(user_file, merged)
         if saved:
-            if crash and not answer:
+            if conflicts:
+                # The input already existed with a DIFFERENT answer, and the
+                # merge policy keeps the old one. Saying "added" here made the
+                # next replay disagree with the page.
+                text += '\n[Algorithm Competition Assistant] ' + \
+                    t('answer_conflict_kept') + '\n'
+            elif crash and not answer:
                 # A crashed program has no expected output. Storing its partial
                 # stdout would make every later run "wrong" against a
                 # truncation, so the test is saved with no answer and the panel
@@ -2035,6 +2082,10 @@ def _minimize_counterexample(sess, state, say):
 
     work = _new_session(user_file, std_file, sess.get('generator_file'),
                         sess.get('time_limit', 2), 1)
+    # Expose the work session so closing the page can stop its process: the
+    # minimizer outlives the stress loop, and without this link the close
+    # handler only saw a finished session and left it running.
+    sess['minimizer_session'] = work
     try:
         try:
             work['build_root'] = tempfile.mkdtemp(prefix='cph-minimize-')
@@ -2062,6 +2113,10 @@ def _minimize_counterexample(sess, state, say):
         cache = {}
 
         def still_fails(candidate):
+            if sess.get('stop_requested'):
+                # The page was closed (or Stop pressed): stop compiling and
+                # running candidates instead of finishing the whole budget.
+                return False
             if time.monotonic() >= deadline:
                 return False
             cache_key = (len(candidate), hash(candidate))
@@ -2130,6 +2185,7 @@ def _minimize_counterexample(sess, state, say):
             preview += '\n... [preview truncated; %d characters omitted]' % (len(reduced) - preview_limit)
         say('[ACA] Reduced input preview:\n' + preview + '\n')
     finally:
+        sess.pop('minimizer_session', None)
         _finish_stress(work)
 
 
@@ -2187,8 +2243,10 @@ class CphStressReplayCommand(sublime_plugin.TextCommand):
 
 	def run(self, edit):
 		# Replay belongs to the page it was invoked on: with several stress
-		# pages open, each keeps its own last counterexample.
-		sess = _sessions.get(self.view.id())
+		# pages open, each keeps its own last counterexample. From a source
+		# view there is no session under this view id - resolve the file's
+		# stress page instead (Minimize already did).
+		sess = _sessions.get(self.view.id()) or _session_for_view(self.view)
 		state = sess.get('last_counterexample') if sess else None
 		if not state or state.get('seed') is None:
 			sublime.status_message('[Algorithm Competition Assistant] ' + t('stress_no_counterexample'))
@@ -2306,13 +2364,14 @@ class CphStressEvents(sublime_plugin.EventListener):
         if sess is None:
             return
         unregister_stress_view(view.id())
-        if sess['running']:
+        if sess['running'] or sess.get('minimizing'):
             sess['stop_requested'] = True
-            proc = sess.get('current_proc')
-            if proc is not None:
-                killer = threading.Thread(target=_kill_tree, args=(proc,))
-                killer.daemon = True
-                killer.start()
+            work = sess.get('minimizer_session') or {}
+            for proc in (sess.get('current_proc'), work.get('current_proc')):
+                if proc is not None:
+                    killer = threading.Thread(target=_kill_tree, args=(proc,))
+                    killer.daemon = True
+                    killer.start()
 
 
 def plugin_unloaded():
