@@ -174,6 +174,21 @@ _WA_RELEASE_HINTED = set()
 _DETAIL_DIFF_LIMIT = 200
 
 
+def _diff_with_cap(expected, stdout):
+	"""build_line_diff with a display cap, safe across a partial upgrade.
+
+	Package Control can briefly leave the NEW panel module running beside an
+	OLD core/cph_verdict.py that has no ``max_ops``. Clicking detail used to
+	raise TypeError there and the detail view never opened at all - the
+	whole feature looked deleted. Falling back to the uncapped call keeps the
+	page working; the cap is only a performance guard, not a verdict input.
+	"""
+	try:
+		return build_line_diff(expected, stdout, max_ops=_DETAIL_DIFF_LIMIT + 1)
+	except TypeError:
+		return build_line_diff(expected, stdout)
+
+
 def _iter_local_includes(path, seen=None, depth=3):
 	"""Local headers reachable through `#include "..."` (best effort).
 
@@ -3104,8 +3119,7 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 			# One past the display limit: enough to prove there is more and
 			# to keep the "truncated" notice, without building every op of a
 			# multi-megabyte mismatch.
-			ops, total = build_line_diff(expected, stdout,
-										 max_ops=_DETAIL_DIFF_LIMIT + 1)
+			ops, total = _diff_with_cap(expected, stdout)
 			if ops is None:
 				lines.append(t('diff_all_match', n=total))
 			elif same:

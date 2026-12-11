@@ -1,0 +1,19 @@
+Algorithm Competition Assistant 5.0.2
+======================================
+
+Fixes a broken detail view after an incomplete package update.
+
+* The detail page now works even when a half-applied update leaves the new
+  run panel beside an old core/cph_verdict.py: the capped diff call falls
+  back to the older signature instead of raising TypeError and leaving the
+  detail tab blank.
+* Auto-run, sample refresh, run-mode commands and test-file commands keep
+  loading when a stale core/cph_views.py is still in memory during an
+  update; they fall back to a local full-path panel lookup.
+* A fresh, complete 5.0.2 package is attached to this release, so Package
+  Control replaces every file at once instead of mixing versions.
+
+If the detail view is still blank after installing, restart Sublime Text:
+the plugin host keeps old modules in memory until it is restarted.
+
+Regression tests: 1220 checks, 0 failures.

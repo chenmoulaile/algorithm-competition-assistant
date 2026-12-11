@@ -17,7 +17,24 @@ import sublime_plugin
 from .core.cph_i18n import t
 from .core.cph_settings import load_all_tests, notify_io_error
 from .core.cph_tests_merge import merge_into_file
-from .core.cph_views import RUN_SOURCE, run_view_for
+try:
+    from .core.cph_views import RUN_SOURCE, run_view_for
+except ImportError:
+    # A partial upgrade may leave an OLD core/cph_views.py loaded.
+    RUN_SOURCE = 'cph_run_source'
+
+    def run_view_for(window, source_file):
+        if window is None or not source_file:
+            return None
+        want = os.path.normcase(os.path.normpath(source_file))
+        for view in window.views():
+            tagged = view.settings().get(RUN_SOURCE)
+            if tagged and os.path.normcase(os.path.normpath(tagged)) == want:
+                return view
+        for view in window.views():
+            if (view.name() or '') == os.path.basename(source_file) + ' -run':
+                return view
+        return None
 
 
 SEPARATOR = re.compile(r'^[ \t]*[-=]{3,}[ \t]*$', re.M)

@@ -10434,6 +10434,33 @@ def main():
     check('unload closes the companion socket only after shutdown',
           'def _shutdown(server=server)' in _comp_src2)
 
+    # A half-applied package update must not take the detail view down: the
+    # new panel called build_line_diff(max_ops=...) against an old verdict
+    # module and every detail click raised TypeError ("detail disappeared").
+    check('a detail diff survives an old core without max_ops',
+          'def _diff_with_cap(' in _tm_src2
+          and 'except TypeError:' in _tm_src2
+          and '_diff_with_cap(expected, stdout)' in _tm_src2)
+    for _mod_name in ('cph_auto', 'cph_extras', 'cph_run_modes', 'cph_tests_io'):
+        _src = _chk_src(_mod_name + '.py')
+        check('%s tolerates an old cph_views at import time' % _mod_name,
+              'except ImportError:' in _src
+              and 'def run_view_for(' in _src)
+    # The shim must actually find the right panel, not just exist.
+    cph_auto = importlib.import_module(pkg + '.cph_auto')
+    _shim_win = sys.modules['sublime'].Window()
+    _shim_a = sys.modules['sublime'].View(
+        settings={'cph_run_view': True, 'cph_run_source': 'D:/a/main.cpp'})
+    _shim_a.set_name('main.cpp -run')
+    _shim_b = sys.modules['sublime'].View(
+        settings={'cph_run_view': True, 'cph_run_source': 'D:/b/main.cpp'})
+    _shim_b.set_name('main.cpp -run')
+    _shim_win._views.extend((_shim_a, _shim_b))
+    check('the panel finder matches the full path, not the basename',
+          cph_auto.run_view_for(_shim_win, 'D:/b/main.cpp') is _shim_b
+          and cph_auto.run_view_for(_shim_win, 'D:/c/main.cpp') is None,
+          repr([v.settings().get('cph_run_source') for v in _shim_win.views()]))
+
     print('')
     print('%d checks, %d failures' % (CHECKS[0], len(FAILURES)))
     if FAILURES:

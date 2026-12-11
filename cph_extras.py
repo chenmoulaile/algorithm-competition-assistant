@@ -24,7 +24,22 @@ from .core.cph_stats import (record_run, reset as stats_reset,
 from .core.cph_tests_merge import merge_tests
 from .core.cph_settings import (load_all_tests, save_tests, notify_io_error,
 								tests_lock)
-from .core.cph_views import run_view_for
+try:
+    from .core.cph_views import run_view_for
+except ImportError:
+    # A partial upgrade may leave an OLD core/cph_views.py loaded.
+    def run_view_for(window, source_file):
+        if window is None or not source_file:
+            return None
+        want = os.path.normcase(os.path.normpath(source_file))
+        for view in window.views():
+            tagged = view.settings().get('cph_run_source')
+            if tagged and os.path.normcase(os.path.normpath(tagged)) == want:
+                return view
+        for view in window.views():
+            if (view.name() or '') == os.path.basename(source_file) + ' -run':
+                return view
+        return None
 
 
 def _settings():
