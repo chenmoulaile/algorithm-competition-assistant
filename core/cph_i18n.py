@@ -703,6 +703,13 @@ STRINGS = {
         'zh': 'checker 判定: {message}',
         'en': 'Checker verdict: {message}',
     },
+    'stress_checker_failed': {
+        'zh': '对拍中止: 第 {round} 轮 checker 自身失败（{verdict}: {message}），'
+              '这不是反例，未保存任何测试点',
+        'en': 'stress test stopped: the checker itself failed at round {round} '
+              '({verdict}: {message}); this is not a counterexample and nothing '
+              'was saved',
+    },
     'stress_diff': {
         'zh': '差异:',
         'en': 'Diff:',

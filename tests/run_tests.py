@@ -6525,8 +6525,22 @@ def main():
           'from .core import cph_checker' in stress_src
           and 'cph_checker.judge(' in stress_src
           and 'cph_checker.config(' in stress_src)
+    _checker_mod = importlib.import_module(pkg + '.core.cph_checker')
     check('the checker decides instead of a plain line diff',
-          'is_diff = not res.get(\'ok\')' in stress_src)
+        _checker_mod.is_mismatch({'ok': False, 'verdict': 'wrong_answer'})
+        and _checker_mod.is_mismatch({'ok': False, 'verdict': 'presentation_error'})
+        and _checker_mod.is_mismatch({'ok': False, 'verdict': 'partially_correct'})
+        and not _checker_mod.is_mismatch({'ok': True, 'verdict': 'accepted'}))
+    # A checker that fails on its own - a timeout, a binary that cannot be
+    # started, a crash, an exit code testlib does not define - is not a
+    # counterexample. The old `not res['ok']` test reported one anyway and
+    # saved the std output as the "correct" answer for an input the user's
+    # program may have solved correctly.
+    check('a broken checker is not reported as a counterexample',
+        not _checker_mod.is_mismatch({'ok': False, 'verdict': 'unknown_error'})
+        and not _checker_mod.is_mismatch({'ok': False, 'verdict': 'runtime_error'})
+        and 'cph_checker.is_mismatch(' in stress_src
+        and "is_diff = not res.get('ok')" not in stress_src)
     check('the stress loop honours the float tolerance',
           'outputs_equal(' in stress_src
           and 'float_tolerance' in stress_src)
@@ -10462,6 +10476,58 @@ def main():
           repr([v.settings().get('cph_run_source') for v in _shim_win.views()]))
 
     print('')
+    print('== round 11: v5.1.0 audit fixes ==')
+    _tm_mod2 = importlib.import_module(pkg + '.test_manager')
+    _verdict_mod2 = importlib.import_module(pkg + '.core.cph_verdict')
+    _state_mod2 = importlib.import_module(pkg + '.core.cph_state')
+    _pm_src2 = _chk_src('Modules/ProcessManager.py')
+    _int_src3 = _chk_src('core/cph_interactive.py')
+
+    # A hand-edited tests file can hold a bare string where a list belongs.
+    check('a string answer is one answer, not one per character',
+        _tm_mod2._as_answer_list('42') == ('42',)
+        and _tm_mod2._as_answer_list(None) == ()
+        and list(_tm_mod2._as_answer_list(['a', 'b'])) == ['a', 'b'])
+
+    # A sanitizer report on stderr with exit code 0 is the only witness of a
+    # crash; the old rule only looked at stdout and scored such a run AC.
+    _v_re = _verdict_mod2.get_verdict_by_code(
+        rtcode=0, runtime=10, time_limit_ms=1000, memory_limit_mb=None,
+        stderr='==1==ERROR: AddressSanitizer: heap-buffer-overflow',
+        stdout='42', expected_output='42', ignore_error=True)
+    check('a crash on stderr with exit 0 is a runtime error',
+        _v_re['name'] == 'RE', repr(_v_re))
+    _v_ok = _verdict_mod2.get_verdict_by_code(
+        rtcode=0, runtime=10, time_limit_ms=1000, memory_limit_mb=None,
+        stderr='debug: visiting node 3', stdout='42', expected_output='42',
+        ignore_error=True)
+    check('ordinary stderr output still does not turn a run into RE',
+        _v_ok['name'] == 'AC', repr(_v_ok))
+
+    # A kill that fails must not forget the process that still holds the exe.
+    _held = os.path.join(tempfile.gettempdir(),
+        'cph-tests-held-%d.exe' % os.getpid())
+    def _boom():
+        raise OSError('access denied')
+    _state_mod2.register_live('cph-tests:held', lambda: True, _boom,
+        exe_path=_held)
+    _freed = _state_mod2.kill_live_for_exe(_held)
+    check('a failed kill keeps the process registered',
+        _freed == 0 and _state_mod2.live_count() >= 1)
+    _state_mod2.unregister_live('cph-tests:held')
+
+    # The gdb replay used to run a file-IO program with cwd=the problem
+    # folder, where freopen("add.out", "w") truncates the real data file.
+    check('the gdb replay refuses a file-IO program',
+        'if self.is_io_files():' in _pm_src2)
+    check('a late kill does not mark the next run as terminated',
+        _pm_src2.index('if proc is getattr(self, \'process\', None):')
+        < _pm_src2.index('self.terminated = True'))
+    check('the interactive scratch dir is created inside the cleanup scope',
+        _int_src3.index('workdir = None')
+        < _int_src3.index("workdir = tempfile.mkdtemp(prefix='cph-interactor-')")
+        and _int_src3.count("workdir = tempfile.mkdtemp") == 1)
+
     print('%d checks, %d failures' % (CHECKS[0], len(FAILURES)))
     if FAILURES:
         print('failed:')

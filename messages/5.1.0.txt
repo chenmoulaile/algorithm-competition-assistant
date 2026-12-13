@@ -1,0 +1,52 @@
+Algorithm Competition Assistant 5.1.0
+======================================
+
+Pins the plugin to the modern Python host and fixes judging, stress and
+process-cleanup defects.
+
+Plugin host
+-----------
+
+* The package now ships `.python-version` (3.8), so the host is deterministic:
+  Python 3.8 on builds 4050-4204 and Python 3.14 on 4205+, instead of
+  following the `disable_plugin_host_3.3` setting between 3.3 and 3.14.
+  `package-metadata.json` says python_version 3.8 to match.
+* `tests/check_py33.py` is replaced by `tests/check_py38.py`: the floor is
+  3.8 and the guard also rejects modules and APIs that 3.9-3.14 removed.
+  CI now runs Python 3.14 as well.
+
+Important fixes
+---------------
+
+* Stress testing no longer reports the checker's own failure (a timeout, a
+  binary that cannot be started, a crash, an exit code testlib does not
+  define) as a counterexample, and no longer saves the standard output as the
+  "correct" answer for it. The run stops and says why instead.
+* The gdb crash replay no longer runs a file-IO program in the problem
+  folder, where freopen("add.out", "w", stdout) truncated the real data file
+  the contestant downloaded.
+* Interactive problems: when the interactor has judged and exited but the
+  solution never exits, the interactor's verdict is kept instead of being
+  overwritten with TLE at the wall deadline.
+* Interactive problems: the scratch directory is created inside the block
+  that cleans it up, and a case runner that raises no longer takes its
+  worker thread down (the panel used to report one result less than it had
+  tests).
+* A late kill thread no longer marks the run that replaced its target as
+  terminated - which rewrote that run's verdict to SKIPPED - and no longer
+  unregisters the new run's process, which nothing could reap any more.
+* A failed kill keeps its registration: the process still holds the binary,
+  and the next compile only said "cannot open output file: Permission
+  denied" with no way to find out why.
+* A crash signature on stderr with exit code 0 is a runtime error, not AC.
+* `correct_answers` written as a bare string in a hand-edited tests file is
+  one answer, not one answer per character (every such sample was WA).
+* The output byte budget is reset at the start of every run, so a manager
+  reused for the next test no longer starts with the previous test's spent
+  budget and capped flag.
+* Replay refuses to start while the minimizer is running, and unloading the
+  package removes the stress and checker scratch directories.
+* Unloading the package drops its settings callback and no longer lets a
+  queued deferred init run against a package that is gone.
+
+Regression tests: 1228 checks, 0 failures.

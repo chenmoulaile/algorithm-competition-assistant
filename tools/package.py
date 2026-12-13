@@ -58,7 +58,7 @@ def metadata(version):
         'version': version,
         'sublime_text': '>=4095',
         'platforms': ['*'],
-        'python_version': '3.3',
+        'python_version': '3.8',
         'url': 'https://github.com/chenmoulaile/algorithm-competition-assistant',
         'issues': 'https://github.com/chenmoulaile/algorithm-competition-assistant/issues',
         'author': ['chenmoulaile'],

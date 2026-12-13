@@ -4,11 +4,20 @@ import os
 import sublime
 
 # Kept in sync with messages.json by tests/check_messages.py.
-VERSION = '5.0.2'
+VERSION = '5.1.0'
+
+#: plugin_unloaded() runs before Sublime drops the module, but the
+#: deferred _init() below can still be queued on the main thread when a
+#: package reload happens that early. Without this flag it would run on a
+#: package that no longer exists and register a settings callback nobody
+#: ever clears.
+_unloading = False
 
 
 def plugin_loaded():
     """Called when the package loads."""
+    global _unloading
+    _unloading = False
     try:
         # Say which build this host actually loaded. Sublime does not hot
         # reload the package's .py files, so a run can easily be judged by
@@ -24,7 +33,19 @@ def plugin_loaded():
 
 
 def plugin_unloaded():
+    global _unloading
+    _unloading = True
     print('[Algorithm Competition Assistant] plugin unloaded')
+    try:
+        # The callback registered in _init() closes over this module. Leaving
+        # it in the settings object kept the old module alive across a reload
+        # and made a language switch update the module that is no longer
+        # loaded.
+        sublime.load_settings(
+            'Algorithm Competition Assistant.sublime-settings').clear_on_change(
+                'cph_language')
+    except Exception:
+        pass
     try:
         # Drop cached HTML/CSS so an updated package is picked up, and stop
         # any listener so the port is released.
@@ -60,6 +81,8 @@ def plugin_unloaded():
 
 
 def _init():
+    if _unloading:
+        return
     try:
         # Record which build this host loaded so the doctor can name it: root
         # level modules may not import each other under Package Control's

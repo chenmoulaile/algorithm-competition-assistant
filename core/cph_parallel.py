@@ -419,14 +419,26 @@ def run_batch(make_manager, cases, workers=4, time_limit_ms=None,
                 index = state['next']
                 state['next'] += 1
             input_text, expected = cases[index]
-            if case_runner is not None:
-                results[index] = case_runner(index, input_text, expected)
-            else:
-                results[index] = _run_one(
-                    make_manager, input_text, expected, time_limit_ms,
-                    memory_limit_mb, float_tolerance, regard_pe_as_ac, judge,
-                    cancel=cancel, on_manager=on_manager,
-                    ignore_stderr=ignore_stderr)
+            try:
+                if case_runner is not None:
+                    results[index] = case_runner(index, input_text, expected)
+                else:
+                    results[index] = _run_one(
+                        make_manager, input_text, expected, time_limit_ms,
+                        memory_limit_mb, float_tolerance, regard_pe_as_ac, judge,
+                        cancel=cancel, on_manager=on_manager,
+                        ignore_stderr=ignore_stderr)
+            except Exception as e:
+                # A runner that raises must not take the worker down with it: the
+                # hole it left in `results` reached on_done as None, so the panel
+                # reported one result less than it had tests and the progress bar
+                # never reached the total.
+                results[index] = {
+                    'rtcode': None, 'stdout': '', 'stderr': '', 'runtime': 0,
+                    'memory': None, 'crash': None, 'capped': False,
+                    'error': '%s: %s' % (type(e).__name__, e),
+                    'verdict': get_verdict('unknown_error'),
+                }
             report()
 
     def supervise():

@@ -350,6 +350,23 @@ def run_view_status_label(run_file, time_limit_ms, memory_limit_mb):
 		return ''
 
 
+def _as_answer_list(value):
+	"""The accepted answers of one test, whatever shape the file used.
+
+	A hand-edited tests file may hold a bare string instead of a list
+	("correct_answers": "42"). Iterating it yielded one answer per
+	CHARACTER, so the program's real "42" matched nothing and every such
+	sample was reported WA.
+	"""
+	if value is None:
+		return ()
+	if isinstance(value, str):
+		return (value,)
+	if isinstance(value, (list, tuple, set, frozenset)):
+		return value
+	return (value,)
+
+
 def _clean_newlines(s):
 	"""Normalize CRLF / lone CR in stored test data.
 
@@ -719,10 +736,12 @@ class CphTestManagerCommand(sublime_plugin.TextCommand):
 				# in is_correct_answer() and the card kept offering accept.
 				# str(... or ''): a hand-edited tests file can hold null or
 				# a number, and .strip() on those raised AttributeError.
-				self.correct_answers = set(str(_clean_newlines(x) or '').strip()
-										   for x in prop.get('correct_answers', ()))
-				self.uncorrect_answers = set(str(_clean_newlines(x) or '').strip()
-											 for x in prop.get('uncorrect_answers', ()))
+				self.correct_answers = set(
+					str(_clean_newlines(x) or '').strip()
+					for x in _as_answer_list(prop.get('correct_answers')))
+				self.uncorrect_answers = set(
+					str(_clean_newlines(x) or '').strip()
+					for x in _as_answer_list(prop.get('uncorrect_answers')))
 
 			self.start = start
 			self.fold = True

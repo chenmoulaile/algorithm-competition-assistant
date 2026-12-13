@@ -499,13 +499,13 @@ TLE 原因）可以仍然用中文：设 `"message_language": "zh"`（默认 `"a
 
 ## 开发
 
-- **插件宿主**：Sublime Text build 4213 起，默认插件宿主是 Python 3.14，旧的 3.3 宿主
-  默认禁用；本插件实测在 3.14 宿主上加载运行正常。代码本身仍以 **Python 3.3 为兼容性
-  下限**，不能用 f-string、`subprocess.run`、`Popen(encoding=…)` 这些新版本的东西，
-  `tests/check_py33.py` 会拦。
-- 回归测试：`python tests/run_tests.py`，当前 1220 项，0 失败。测试用假的 `sublime`
+- **插件宿主**：包内新增 `.python-version`（内容 `3.8`），把宿主固定下来，不再随
+  `disable_plugin_host_3.3` 设置在 3.3 与 3.14 之间摇摆：build 4050–4204 用 Python 3.8，
+  build 4205+ 用 Python 3.14（该版本起二进制里已移除 3.8，`3.8` 是官方保留的等价写法）。
+  `tests/check_py38.py` 把代码限制在这个区间内，并拦截 3.9–3.14 已删除的模块与 API。
+- 回归测试：`python tests/run_tests.py`，当前 1228 项，0 失败。测试用假的 `sublime`
   模块，不需要装 Sublime。
-- CI 跑 Linux（3.9 / 3.12）、Windows、macOS。
+- CI 跑 Linux（3.9 / 3.12 / 3.14）、Windows、macOS。
 - 版本号在 `plugin_init.py`。发版要往 `messages.json` 加对应键、放
   `messages/<版本>.txt`，并在 `RELEASE_NOTES_CN.md` 里加 `# vX.Y.Z` 小节；
   `tests/check_messages.py` 会交叉核对版本小节与键。

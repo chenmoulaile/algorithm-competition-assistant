@@ -35,6 +35,9 @@ _compiled = {}
 #: path -> (mtime, error): a failed build is not retried for the same source
 #: mtime, so a broken interactor cannot freeze every run with a compile.
 _failed = {}
+#: How long the solution may keep running after the interactor has exited
+#: and judged, before the run stops waiting for it.
+_INTERACTOR_GRACE_SECONDS = 1.5
 _COMPILE_TIMEOUT = 30
 
 
@@ -257,13 +260,8 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 		'message': '', 'interactor_output': '',
 	}
 
-	workdir = tempfile.mkdtemp(prefix='cph-interactor-')
-	in_path = os.path.join(workdir, 'input.txt')
-	out_path = os.path.join(workdir, 'output.txt')
-	ans_path = os.path.join(workdir, 'answer.txt')
-	_write(in_path, input_text)
-	_write(out_path, '')
-	_write(ans_path, answer_text)
+	workdir = None
+	in_path = out_path = ans_path = None
 
 	solution = None
 	interactor = None
@@ -272,6 +270,18 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 	collected = {'solution': [], 'interactor': [], 'interactor_err': []}
 
 	try:
+		# Inside the try on purpose: a failure here (a full disk, a read-only
+		# temp root) used to escape run_case before the finally that owns the
+		# cleanup, so the directory leaked and the pool's worker thread died
+		# with it.
+		workdir = tempfile.mkdtemp(prefix='cph-interactor-')
+		in_path = os.path.join(workdir, 'input.txt')
+		out_path = os.path.join(workdir, 'output.txt')
+		ans_path = os.path.join(workdir, 'answer.txt')
+		_write(in_path, input_text)
+		_write(out_path, '')
+		_write(ans_path, answer_text)
+
 		solution = make_solution()
 		solution.set_separate_stderr(True)
 		# The dialogue is the input: a problem that also has saved file-IO
@@ -422,15 +432,27 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 		timed_out = False
 		solution_timed_out = False
 		cancelled = False
+		interactor_done_at = None
 		while True:
 			if interactor.poll() is not None and solution.is_stopped() is not None:
 				break
+			if interactor.poll() is not None:
+				# The interactor has judged and exited, but a solution that ignores
+				# the EOF the pump forwards never exits on its own. Without a grace
+				# window the loop ran to the wall deadline and the TLE branch below
+				# overwrote the verdict the interactor had already given - an AC or a
+				# WA reported as TLE.
+				if interactor_done_at is None:
+					interactor_done_at = time.monotonic()
+				elif (time.monotonic() - interactor_done_at
+					> _INTERACTOR_GRACE_SECONDS):
+					break
 			if cancel is not None and cancel.is_set():
 				cancelled = True
 				break
 			if (solution_deadline is not None
-					and time.monotonic() > solution_deadline
-					and solution.is_stopped() is None):
+				and time.monotonic() > solution_deadline
+				and solution.is_stopped() is None):
 				solution_timed_out = True
 				try:
 					solution.terminate()

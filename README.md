@@ -409,14 +409,14 @@ Text printed by a checker itself is never touched.
 
 ## Development
 
-- **Plugin host**: from Sublime Text build 4213 the default plugin host is Python 3.14 and
-  the legacy 3.3 host is disabled by default; the plugin loads and runs on the 3.14 host
-  (tested). The code itself still keeps **Python 3.3 as its compatibility floor**: no
-  f-strings, no `subprocess.run`, no `Popen(encoding=...)` — `tests/check_py33.py` enforces
-  this.
-- Tests: `python tests/run_tests.py`, currently 1220 checks, 0 failures, using a fake
+- **Plugin host**: the package ships `.python-version` containing `3.8`, which pins the
+  host instead of leaving it to the `disable_plugin_host_3.3` setting: Python 3.8 on builds
+  4050-4204, Python 3.14 on 4205+ (3.8 was removed from the binary there and `3.8` is the
+  documented spelling that selects 3.14). `tests/check_py38.py` keeps the code inside that
+  range and rejects modules and APIs that 3.9-3.14 removed.
+- Tests: `python tests/run_tests.py`, currently 1228 checks, 0 failures, using a fake
   `sublime` module and no third-party packages.
-- CI runs Linux (3.9 and 3.12), Windows and macOS.
+- CI runs Linux (3.9, 3.12 and 3.14), Windows and macOS.
 - Bump `VERSION` in `plugin_init.py`. A release adds a `messages/<version>.txt` file, the
   matching `messages.json` key and a `# vX.Y.Z` heading in `RELEASE_NOTES_CN.md`;
   `tests/check_messages.py` cross-checks the notes against `messages.json`.

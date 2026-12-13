@@ -29,6 +29,12 @@ jobs:
             python-version: '3.9'
           - os: ubuntu-24.04
             python-version: '3.12'
+          # The plugin host is Python 3.8 on builds 4050-4204 and Python 3.14
+          # on 4205+ (`.python-version` says 3.8, which selects 3.14 there), so
+          # the newest interpreter in the matrix is the one current users
+          # actually run the plugin on.
+          - os: ubuntu-24.04
+            python-version: '3.14'
           # memprobe / terminate / _needs_shell / taskkill are platform
           # branches, so they need real Windows and macOS runners too.
           - os: windows-latest
@@ -45,8 +51,8 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Python 3.3 host compatibility guard
-        run: python tests/check_py33.py
+      - name: Python 3.8/3.14 host compatibility guard
+        run: python tests/check_py38.py
 
       # The regression suite only checks that every file messages.json names
       # exists, so it cannot see a released version that has no message file

@@ -312,6 +312,14 @@ def get_verdict_by_code(rtcode, runtime, time_limit_ms, memory_limit_mb,
     if stdout is not None and stdout != expected_output and looks_like_crash(stdout):
         return get_verdict('runtime_error')
 
+    # The same for a separate stderr stream: an assert / sanitizer report
+    # written to stderr by a program that still exits 0 (a destructor, a
+    # signal handler, _exit(0)) is the only witness of the crash, and
+    # ignore_error deliberately does not suppress crash text - it only
+    # keeps ordinary stderr noise out of the comparison.
+    if stderr and looks_like_crash(stderr):
+        return get_verdict('runtime_error')
+
     if not expected_output or not expected_output.strip():
         # 没有设置正确答案时,不能判定为 AC,返回未评判
         return get_verdict('unknown_error')

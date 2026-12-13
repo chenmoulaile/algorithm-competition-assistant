@@ -516,6 +516,14 @@ class ProcessManager(object):
 			program = None
 		if not program:
 			return None
+		# A file-IO program reads its sample from a file next to the source and
+		# writes its answer back into that same folder. Replaying it under gdb
+		# with cwd=the problem folder ran the contestant's real data:
+		# freopen("add.out", "w", stdout) truncated the add.out they downloaded.
+		# _io_dir_for() exists for exactly that reason; a replay has no scratch
+		# directory to run in, so it is skipped instead of risking the data.
+		if self.is_io_files():
+			return None
 		gdb = _find_gdb()
 		if not gdb:
 			return None
@@ -993,6 +1001,12 @@ class ProcessManager(object):
 		self._read_buffer = b''
 		self._read_pos = 0
 		self._read_eof = False
+		# The byte budget belongs to one run. It was only reset by
+		# set_output_limit(), so a manager reused for the next test started
+		# with the previous test's spent budget and its capped flag: the
+		# output was cut short and a correct answer was judged OLE.
+		self.output_taken = 0
+		self.output_capped = False
 		self.stdin_closed = False
 
 		try:
@@ -1369,7 +1383,12 @@ class ProcessManager(object):
 
 		# Only a real kill counts as "terminated": a stop clicked a moment
 		# after the program finished must not rewrite its verdict to SKIPPED.
-		self.terminated = True
+		# ...and only for the process that is still current: terminate_async
+		# hands this thread the process it meant to kill, and a new run may
+		# already have replaced self.process. Marking that fresh run as
+		# terminated rewrote its verdict to SKIPPED.
+		if proc is getattr(self, 'process', None):
+			self.terminated = True
 
 		# Everything below works on `proc`, not on self.process: terminate_async
 		# hands us the process it meant to kill, and a new run may already have
@@ -1436,4 +1455,8 @@ class ProcessManager(object):
 		# not mark a fresh run as idle.
 		if proc is getattr(self, 'process', None):
 			self.is_run = False
-		self._untrack_live()
+		# Untrack THIS process only. _untrack_live() dropped every key the
+		# manager holds, so a late kill thread for an older run also removed
+		# the registration of the run that started in the meantime - nothing
+		# could reap it on unload or free the binary before a rebuild.
+		self._untrack_key('run:%s:%s' % (id(self), getattr(proc, 'pid', '?')))

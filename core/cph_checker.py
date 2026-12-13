@@ -37,6 +37,19 @@ EXIT_CODES = {
 	7: 'partially_correct',
 }
 
+def is_mismatch(result):
+	"""True only when the checker really disagreed with the output.
+
+	judge() answers ok=False for its own failures too - a timeout, a
+	binary that cannot be started, a crash, an exit code testlib does not
+	define. Those are not counterexamples: treating them as one made the
+	stress loop report a failing input the user's program may have solved,
+	and saved the std output as the "correct" answer for it.
+	"""
+	return (result or {}).get('verdict') in (
+		'wrong_answer', 'presentation_error', 'partially_correct')
+
+
 DEFAULT_COMPILE_CMD = 'g++ -O2 -std=c++17 -I "{checker_dir}" "{checker}" -o "{checker}.exe"'
 
 #: checker path -> (mtime, exe_path) so a checker is built once per session

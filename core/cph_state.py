@@ -144,9 +144,16 @@ def kill_live_for_exe(exe_path):
 			try:
 				killer()
 				killed += 1
-			except Exception:
-				pass
-		# Whether it was killed or already gone, the binary is free now.
+			except Exception as e:
+				# The kill failed (access denied, a handle the OS still holds): the
+				# process is alive and still has the binary open. Forgetting it here
+				# left nothing that could ever reap it, and the next compile reported
+				# "cannot open output file: Permission denied" with no way to find
+				# out why.
+				print('[Algorithm Competition Assistant] could not stop a process '
+					'holding %s: %s' % (exe_path, e))
+				continue
+		# Dead, or killed: the binary is free now.
 		_live.pop(key, None)
 		_live_exe.pop(key, None)
 	return killed

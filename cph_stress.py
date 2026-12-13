@@ -1714,8 +1714,27 @@ def _run_stress_loop(sess):
                     sess['checker_workdir'] = workdir
                 res = cph_checker.judge(checker_cfg, checker_exe, inp,
                                         user_out, std_out, workdir=workdir)
-                is_diff = not res.get('ok')
                 checker_msg = (res.get('message') or '').strip()
+                # Only a real disagreement is a counterexample. judge() also answers
+                # ok=False when the checker itself failed (timeout, could not be
+                # started, crashed, an exit code testlib does not define) - and treating
+                # that as a diff reported a counterexample the user's program may never
+                # have produced, then saved the std output as the 'correct' answer for
+                # that input, which polluted the sample file.
+                verdict_name = res.get('verdict')
+                if cph_checker.is_mismatch(res):
+                    is_diff = True
+                elif res.get('ok'):
+                    is_diff = False
+                else:
+                    msg = t('stress_checker_failed', round=round_count,
+                        verdict=verdict_name or 'unknown_error',
+                        message=checker_msg or '-')
+                    sublime.set_timeout(
+                        lambda m=msg: _append_stress(sess,
+                            '\n[Algorithm Competition Assistant] ' + m + '\n'), 0)
+                    _stop_stress(sess)
+                    break
             else:
                 # Same comparison rules as the judge-like runner (whitespace
                 # insensitive) plus the configured float tolerance, so a
@@ -2247,6 +2266,14 @@ class CphStressReplayCommand(sublime_plugin.TextCommand):
 		# view there is no session under this view id - resolve the file's
 		# stress page instead (Minimize already did).
 		sess = _sessions.get(self.view.id()) or _session_for_view(self.view)
+		# Start and Minimize refuse while the minimizer owns the session; Replay
+		# did not, so a click during minimization started a second compile-and-run
+		# worker that appended to the same page and could save a counterexample
+		# while the minimizer was still running.
+		if sess and sess.get('minimizing'):
+			sublime.status_message('[Algorithm Competition Assistant] '
+				+ t('stress_minimize_stop_first'))
+			return
 		state = sess.get('last_counterexample') if sess else None
 		if not state or state.get('seed') is None:
 			sublime.status_message('[Algorithm Competition Assistant] ' + t('stress_no_counterexample'))
@@ -2402,6 +2429,16 @@ def plugin_unloaded():
             print('[Algorithm Competition Assistant] stress process survived the unload: %s' % e)
         for key in sess.get('live_keys') or ():
             unregister_live(key)
-        root = sess.get('build_root')
-        if root:
+        for root in (sess.get('build_root'), sess.get('checker_workdir')):
+            if not root:
+                continue
+            # Remove it here too: Sublime calls the per-module plugin_unloaded
+            # hooks in an unspecified order, and plugin_init's clean_temp_dirs()
+            # only knows what is still registered. An unregister that runs first
+            # left the directory behind forever (the sweep only reclaims entries
+            # older than 24h).
+            try:
+                shutil.rmtree(root, ignore_errors=True)
+            except Exception:
+                pass
             unregister_temp_dir(root)
