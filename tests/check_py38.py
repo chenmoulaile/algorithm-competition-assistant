@@ -137,7 +137,7 @@ def main():
                                 'no longer ships' % (rel(path), lineno, name))
 
         for node in ast.walk(tree):
-            if isinstance(node, ast.Match):
+            if isinstance(node, getattr(ast, 'Match', ())):
                 problems.append('%s:%d uses match/case (3.10+)'
                                 % (rel(path), node.lineno))
             if isinstance(node, getattr(ast, 'TryStar', ())):
