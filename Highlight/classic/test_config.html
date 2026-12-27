@@ -1,0 +1,30 @@
+<div class="panel">
+	<a class="test {test_type}" href="test-click">
+		<span class="verdict-badge {verdict_class}">{verdict_short}</span>
+		{test_label} {test_id}
+	</a>
+
+	<a class="config" href="test-edit">
+		{edit_label}
+	</a>
+
+	<a class="config config-run" href="test-run">
+		{run_label}
+	</a>
+
+	<a class="config config-detail" href="test-detail">
+		{detail_label}
+	</a>
+
+	<a class="config config-jump" style="display: {rejump_display};" href="test-jump" title="{rejump_title}">
+		{rejump_label}
+	</a>
+
+	<a class="config">
+		<i class="runtime-info" style="padding: 1px 5px; position: relative; font-style: normal">{runtime}</i>
+	</a>
+
+	<a class="config" style="display: {memory_display};">
+		<i class="memory-info" style="padding: 1px 5px; position: relative; font-style: normal">{memory}</i>
+	</a>
+</div>

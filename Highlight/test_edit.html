@@ -1,15 +1,15 @@
-<div class="panel">
-	<a class="test" href="test-click">
+<div class="panel" style="padding: 2px 4px;">
+	<a class="test" href="test-click" style="color: color(var(--foreground)); padding: 0px; margin-right: 8px;">
 		{test_label} {test_id}
 	</a>
-	
-	<a class="config config-action" href="test-save">
+
+	<a class="config config-action" href="test-save" style="color: color(var(--foreground) alpha(0.85)); padding: 0px; margin-right: 8px;">
 		{save_label}
 	</a>
 
-	<a class="config config-action config-stop" href="test-delete">
-		{delete_label}	
+	<a class="config config-action config-stop" href="test-delete" style="color: var(--redish); padding: 0px; margin-right: 8px;">
+		{delete_label}
 	</a>
 
-	<span class="edit-hint">{hint}</span>
+	<span class="edit-hint" style="color: color(var(--foreground) alpha(0.50)); padding: 0px;">{hint}</span>
 </div>

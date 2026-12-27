@@ -69,12 +69,8 @@ def parse_compiler_version(banner):
 
 def _startupinfo():
 	"""Keep the probe consoles from flashing on Windows."""
-	if sublime.platform() != 'windows':
-		return None
-	import subprocess
-	info = subprocess.STARTUPINFO()
-	info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-	return info
+	from .core import cph_proc
+	return cph_proc.hidden_startupinfo()
 
 
 def _kill_probe_tree(proc):
@@ -118,7 +114,8 @@ def _run_capture(args, cwd=None, timeout=90):
 	else:
 		kwargs['start_new_session'] = True
 	try:
-		proc = subprocess.Popen(args, shell=isinstance(args, str),
+		from .core import cph_proc
+		proc = cph_proc.popen(args, shell=isinstance(args, str),
 							stdout=subprocess.PIPE,
 							stderr=subprocess.STDOUT, cwd=cwd,
 							startupinfo=_startupinfo(), **kwargs)

@@ -15,10 +15,12 @@
 .workbuddy/ export-ignore
 .workbuddy-ai export-ignore
 .zcode/ export-ignore
+.box-agent/ export-ignore
 _fake_packages/ export-ignore
 .github/ export-ignore
 tests/ export-ignore
 tools/ export-ignore
+docs/ export-ignore
 ScreenShots/ export-ignore
 PC_SUBMISSION_NOTES.md export-ignore
 RELEASE_NOTES_CN.md export-ignore

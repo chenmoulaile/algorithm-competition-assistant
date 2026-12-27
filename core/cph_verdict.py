@@ -222,6 +222,8 @@ def tokenize(s):
     return s.split()
 
 
+
+
 def numbers_equal(a, b, tolerance):
     """Compare two tokens with a numeric tolerance when both look numeric.
 
@@ -275,15 +277,17 @@ def get_verdict_by_code(rtcode, runtime, time_limit_ms, memory_limit_mb,
     # what an OOM killer or the OS reports, 124/142 is what timeout(1) and
     # SIGALRM produce. is_crash_exit_code() covers 128..192, so testing it
     # first made both branches below unreachable (dead code).
+    # 137 / 124 / 142 are only clues: a shell encodes SIGKILL as 128+9 and
+    # timeout(1) encodes SIGTERM as 124, but `return 137;` in a healthy
+    # program produces the same number. They decide MLE/TLE only when the
+    # measurement backs it up (memory over the limit, runtime over the limit);
+    # otherwise they are an ordinary non-zero exit -> runtime error.
+    if rtcode == 137 and memory_limit_mb and memory_used_mb and \
+            float(memory_used_mb) > float(memory_limit_mb):
+        return get_verdict('memory_limit_exceed')
+    if rtcode in (124, 142) and time_limit_ms and runtime and runtime > time_limit_ms:
+        return get_verdict('time_limit_exceed')
     if rtcode != 0:
-        # 137 is the shell encoding of SIGKILL (128+9) and is what an OOM
-        # killer reports. Plain 9 is NOT: Python reports a POSIX signal as
-        # -9, and a program that simply `return 9;` was judged MLE without
-        # any memory measurement.
-        if rtcode == 137:
-            return get_verdict('memory_limit_exceed')
-        if rtcode == 124 or rtcode == 142:
-            return get_verdict('time_limit_exceed')
         # Anything else non-zero is a crash, including a signal (negative on
         # POSIX) or an NTSTATUS value: RE even when the runtime is also over
         # the limit, because dying on an access violation at 2.1s is an RE.
@@ -413,14 +417,34 @@ def get_verdict_for_answers(rtcode, runtime, time_limit_ms, memory_limit_mb,
         answers = ['']
 
     best = None
+    # P1 perf: tokenize the actual output ONCE. Answers with a different
+    # token count can only be WA - skip them without any comparison.
+    actual_tokens = None
+    length_check = not (rtcode and rtcode != 0) and not (
+        memory_limit_mb and memory_used_mb is not None
+        and memory_used_mb > float(memory_limit_mb))
+    if length_check and isinstance(stdout, str):
+        try:
+            actual_tokens = tokenize(stdout)
+        except Exception:
+            actual_tokens = None
     for answer in answers:
-        verdict = get_verdict_by_code(
-            rtcode=rtcode, runtime=runtime, time_limit_ms=time_limit_ms,
-            memory_limit_mb=memory_limit_mb, stderr=stderr, stdout=stdout,
-            expected_output=answer, ignore_error=ignore_error,
-            ole_size=ole_size, regard_pe_as_ac=regard_pe_as_ac,
-            memory_used_mb=memory_used_mb,
-            float_tolerance=float_tolerance)
+        verdict = None
+        if actual_tokens is not None:
+            try:
+                answer_tokens = tokenize(answer)
+            except Exception:
+                answer_tokens = None
+            if answer_tokens is not None and len(answer_tokens) != len(actual_tokens):
+                verdict = get_verdict('wrong_answer')
+        if verdict is None:
+            verdict = get_verdict_by_code(
+                rtcode=rtcode, runtime=runtime, time_limit_ms=time_limit_ms,
+                memory_limit_mb=memory_limit_mb, stderr=stderr, stdout=stdout,
+                expected_output=answer, ignore_error=ignore_error,
+                ole_size=ole_size, regard_pe_as_ac=regard_pe_as_ac,
+                memory_used_mb=memory_used_mb,
+                float_tolerance=float_tolerance)
         if best is None:
             best = verdict
         else:
@@ -501,15 +525,17 @@ def looks_like_crash(text):
 
     Only the first and last _CRASH_SCAN_WINDOW bytes are scanned: every
     signature here announces the crash (a traceback opens the stream, a
-    sanitizer summary closes it), never the middle. Known consequence, judged
-    acceptable: a user-configured *recovering* ubsan prints "runtime error:"
-    mid-stream and keeps running - a run that prints that, keeps going and
-    still answers correctly now scores AC instead of RE.
+    sanitizer summary closes it), never the middle. That is what keeps the
+    cost flat regardless of how big the output is (docs/REFACTOR_SPEC.md
+    section 8.2: the mid-stream scan added earlier scaled with the output
+    and was removed). Known consequence, judged acceptable: a
+    user-configured *recovering* ubsan prints "runtime error:" mid-stream
+    and keeps running - such a run still scores AC instead of RE.
     """
     if not text:
         return False
     if len(text) > _CRASH_SCAN_WINDOW:
-        text = text[:_CRASH_SCAN_WINDOW // 2] + '\n' + text[-_CRASH_SCAN_WINDOW // 2:]
+        text = text[:_CRASH_SCAN_WINDOW // 2] + chr(10) + text[-_CRASH_SCAN_WINDOW // 2:]
     for pattern in _CRASH_TEXT:
         if pattern.search(text):
             return True
@@ -524,6 +550,50 @@ def normalize_lines(s):
     s = s.replace('\r\n', '\n').replace('\r', '\n')
     s = s.rstrip('\n')
     return [line.rstrip() for line in s.split('\n')]
+
+
+def _block_diff_hash(lines, start, block):
+    """Hash one block of normalized lines to skip equal regions fast."""
+    return hash(tuple(lines[start:start + block]))
+
+
+def _block_common_window(exp, act, block=256):
+    """(head, tail) common line counts; block hashes for large outputs.
+
+    Line indices stay exact: the block scan is refined line by line at each
+    boundary, so only identical whole blocks are skipped by hash.
+    """
+    limit = min(len(exp), len(act))
+    if limit < block * 4:
+        head = 0
+        while head < limit and exp[head] == act[head]:
+            head += 1
+        tail = 0
+        while (tail < limit - head
+               and exp[len(exp) - 1 - tail] == act[len(act) - 1 - tail]):
+            tail += 1
+        return head, tail
+    head = 0
+    while (head + block <= limit
+           and _block_diff_hash(exp, head, block)
+           == _block_diff_hash(act, head, block)):
+        head += block
+    edge = min(limit, head + block)
+    while head < edge and exp[head] == act[head]:
+        head += 1
+    rem = limit - head
+    tail = 0
+    while tail + block <= rem:
+        es = len(exp) - tail - block
+        as_ = len(act) - tail - block
+        if _block_diff_hash(exp, es, block) != _block_diff_hash(act, as_, block):
+            break
+        tail += block
+    edge = min(rem, tail + block)
+    while (tail < edge
+           and exp[len(exp) - 1 - tail] == act[len(act) - 1 - tail]):
+        tail += 1
+    return head, tail
 
 
 #: SequenceMatcher is quadratic in the worst case and this runs on the UI
@@ -562,15 +632,10 @@ def build_line_diff(expected, actual, max_ops=None):
 
     # Only the region between the first and the last difference can produce
     # a non-equal opcode, so SequenceMatcher is handed just that window.
-    # Line numbers below are offset back by `head`.
-    limit = min(len(exp), len(act))
-    head = 0
-    while head < limit and exp[head] == act[head]:
-        head += 1
-    tail = 0
-    while (tail < limit - head
-           and exp[len(exp) - 1 - tail] == act[len(act) - 1 - tail]):
-        tail += 1
+    # Block hashes skip equal regions and the boundaries are refined line by
+    # line; line numbers below are offset back by head.
+    head, tail = _block_common_window(exp, act)
+
     we = exp[head:len(exp) - tail]
     wa = act[head:len(act) - tail]
 

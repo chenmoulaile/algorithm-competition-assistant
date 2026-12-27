@@ -21,6 +21,7 @@ from ..core.cph_i18n import t
 from ..core.cph_settings import get_settings, is_safe_io_filename
 from ..core import cph_state
 from ..core.cph_text import truncate_utf8, utf8_len
+from ..core import cph_proc
 from ..core.cph_build_mode import (get_mode as _build_mode, transform as _apply_build_mode,
                                    get_profile as _get_build_profile,
                                    profiles_for_file as _profiles_for_file)
@@ -43,13 +44,7 @@ _READ_CHUNK = 65536
 _SANITIZE_FLAG = re.compile(r'-fsanitize\S*')
 
 
-def _hidden_startupinfo():
-	"""STARTUPINFO that keeps helper consoles from flashing on Windows."""
-	if sublime.platform() != 'windows':
-		return None
-	si = subprocess.STARTUPINFO()
-	si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-	return si
+_hidden_startupinfo = cph_proc.hidden_startupinfo
 
 
 def _sanitizer_fallback_note():
@@ -618,7 +613,17 @@ class ProcessManager(object):
 		cmd.exe and left a live g++ holding the output file open (Windows) or
 		still burning CPU (POSIX). On POSIX the child leads its own session
 		(setsid below), so a group kill reaches it.
+
+		P0-3: a process that already exited must never be handed to taskkill or
+		killpg - by then its PID may belong to an unrelated process.
 		"""
+		if p is None:
+			return
+		try:
+			if p.poll() is not None:
+				return
+		except Exception:
+			pass
 		if sublime.platform() == 'windows':
 			try:
 				subprocess.Popen(
@@ -643,6 +648,14 @@ class ProcessManager(object):
 
 	def _popen_compile(self, cmd):
 		"""Run one compile command; return (returncode, decoded output)."""
+		# Optional precompiled header (pch_enabled, default off): appends
+		# -include <cph_pch.h> after ensuring its .gch exists. A no-op for
+		# non-C++, for disabled, or when the PCH cannot be built.
+		try:
+			from ..core import cph_pch
+			cmd = cph_pch.augment(cmd, self.file)
+		except Exception:
+			pass
 		PIPE = subprocess.PIPE
 		# Windows: hide console window to avoid flashing
 		startupinfo = None
@@ -669,7 +682,7 @@ class ProcessManager(object):
 				cmd = shlex.split(cmd)
 			except Exception:
 				use_shell = True
-		p = subprocess.Popen(
+		p = cph_proc.popen(
 			cmd,
 			shell=use_shell,
 			stdin=None,
@@ -1010,7 +1023,7 @@ class ProcessManager(object):
 		self.stdin_closed = False
 
 		try:
-			self.process = subprocess.Popen(
+						self.process = cph_proc.popen(
 				cmd,
 				shell=use_shell,
 				stdin=PIPE,
@@ -1250,19 +1263,24 @@ class ProcessManager(object):
 		"""
 		if not text:
 			return text
+		# Encode once and reuse the bytes for both the size and the cut: the
+		# old code called utf8_len(text) up to three times per chunk and
+		# then encoded a fourth time inside truncate_utf8.
+		encoded = text.encode('utf-8', 'replace')
+		size = len(encoded)
 		if self.output_limit <= 0:
-			self.output_taken += utf8_len(text)
+			self.output_taken += size
 			return text
 		room = self.output_limit - self.output_taken
 		if room <= 0:
 			# Past the cap: consume, return nothing.
 			self.output_capped = True
 			return ''
-		if utf8_len(text) > room:
+		if size > room:
 			self.output_capped = True
 			self.output_taken = self.output_limit
-			return truncate_utf8(text, room)
-		self.output_taken += utf8_len(text)
+			return encoded[:room].decode('utf-8', 'ignore')
+		self.output_taken += size
 		return text
 
 	def read(self, bfsize=None):

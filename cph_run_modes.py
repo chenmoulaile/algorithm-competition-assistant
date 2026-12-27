@@ -13,22 +13,8 @@ import sublime_plugin
 from .core.cph_build_mode import (MODE_DEBUG, MODE_RELEASE, get_mode, toggle as toggle_build_mode,
                                   profiles_for_file, get_profile, set_profile)
 from .core.cph_i18n import t
-try:
-    from .core.cph_views import run_view_for
-except ImportError:
-    # A partial upgrade may leave an OLD core/cph_views.py loaded.
-    def run_view_for(window, source_file):
-        if window is None or not source_file:
-            return None
-        want = os.path.normcase(os.path.normpath(source_file))
-        for view in window.views():
-            tagged = view.settings().get('cph_run_source')
-            if tagged and os.path.normcase(os.path.normpath(tagged)) == want:
-                return view
-        for view in window.views():
-            if (view.name() or '') == os.path.basename(source_file) + ' -run':
-                return view
-        return None
+from .core.cph_views import run_view_for
+
 
 #: Palette captions are strings (a menu caption is static JSON and can
 #: never follow the `language` setting), so they all start with the package

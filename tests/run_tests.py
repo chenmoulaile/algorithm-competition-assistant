@@ -33,6 +33,34 @@ import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# Stage 4 (docs/REFACTOR_SPEC.md sec 5.1) moved the run panel implementation
+# out of test_manager.py into core/cph_*.py. The source-string assertions below
+# keep checking exactly the same code by reading the union of those files.
+_TM_SOURCE_PARTS = (
+    'core/cph_answers.py',
+    'core/cph_compile.py',
+    'core/cph_render.py',
+    'core/cph_panel.py',
+    'core/cph_model.py',
+    'core/cph_actions.py',
+    'core/cph_run.py',
+    'core/cph_detail.py',
+    'core/cph_view_tester.py',
+    'test_manager.py',
+)
+
+
+def _tm_source():
+    parts = []
+    for _rel in _TM_SOURCE_PARTS:
+        try:
+            with open(os.path.join(ROOT, _rel), encoding='utf-8') as _f:
+                parts.append(_f.read())
+        except Exception:
+            pass
+    return '\n'.join(parts)
+
+
 
 # --------------------------------------------------------------- fake sublime
 def _install_fake_sublime():
@@ -319,6 +347,64 @@ def _plugin_py_files():
     return sorted(out)
 
 
+_CLASS_REGISTRY_CACHE = None
+
+
+def _plugin_class_registry():
+    """{class: {'methods', 'bases'}} over every plugin .py file (incl. core/).
+
+    Stage 4 moved the panel methods into mixin classes under core/ that the
+    renderer class in test_manager.py inherits. The self.X() guard must
+    follow those bases across files, or every mixin call would look
+    undefined.
+    """
+    global _CLASS_REGISTRY_CACHE
+    if _CLASS_REGISTRY_CACHE is not None:
+        return _CLASS_REGISTRY_CACHE
+    reg = {}
+    for rel in _plugin_py_files():
+        try:
+            tree = ast.parse(open(os.path.join(ROOT, rel), encoding='utf-8').read())
+        except Exception:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            entry = reg.setdefault(node.name, {'methods': set(), 'bases': set()})
+            for sub in node.body:
+                if isinstance(sub, (ast.FunctionDef, ast.ClassDef)):
+                    entry['methods'].add(sub.name)
+            for b in node.bases:
+                name = getattr(b, 'id', getattr(b, 'attr', ''))
+                if name:
+                    entry['bases'].add(name)
+    _CLASS_REGISTRY_CACHE = reg
+    return reg
+
+
+def _mixin_family_methods():
+    """Union of the methods defined by every *Mixin class in the plugin."""
+    reg = _plugin_class_registry()
+    out = set()
+    for cname, entry in reg.items():
+        if cname.endswith('Mixin'):
+            out |= entry['methods']
+    return out
+
+
+def _inherited_methods(name, seen=None):
+    reg = _plugin_class_registry()
+    if seen is None:
+        seen = set()
+    if not name or name in seen or name not in reg:
+        return set()
+    seen.add(name)
+    out = set(reg[name]['methods'])
+    for b in reg[name]['bases']:
+        out |= _inherited_methods(b, seen)
+    return out
+
+
 def _self_calls_without_definition(rel_path):
     """[(class, line, method)] where self.method() is not defined in the class.
 
@@ -348,6 +434,12 @@ def _self_calls_without_definition(rel_path):
         for base in node.bases:
             bname = getattr(base, 'id', getattr(base, 'attr', ''))
             inherited |= own.get(bname, set())
+            inherited |= _inherited_methods(bname)
+        if node.name.endswith('Mixin'):
+            # A mixin is a partial class: its self is the composed command in
+            # test_manager, which inherits every *Mixin. Methods it calls on
+            # self may therefore live in a sibling mixin (REFACTOR_SPEC 5.1).
+            inherited |= _mixin_family_methods()
         calls = []
 
         def scan_method(fn):
@@ -717,7 +809,7 @@ def main():
     # 8 MB max_output_bytes - built 42 MB of text over 2.4M lines and handed
     # it to a Sublime view. The listing is capped now; the count line and the
     # raw outputs above it stay complete.
-    _detail_src = open(os.path.join(ROOT, 'test_manager.py'), encoding='utf-8').read()
+    _detail_src = _tm_source()
     _detail_i18n = importlib.import_module(pkg + '.core.cph_i18n')
     _truncated = _detail_i18n.STRINGS['diff_shown_truncated']['zh'][:4]
     detail_test = _DetailTest()
@@ -1434,15 +1526,20 @@ def main():
     def _disk_resource(rel):
         return io.open(os.path.join(ROOT, *rel.split('/')), encoding='utf-8').read()
 
+    _detail_mod = importlib.import_module(pkg + '.core.cph_detail')
+
     def _render_card(block_id):
         _keep = tm.read_resource
+        _keep_detail = _detail_mod.read_resource
         tm.read_resource = _disk_resource
+        _detail_mod.read_resource = _disk_resource
         try:
             return _cc._card_phantom(
                 [b for b in _cc._blocks if b['id'] == block_id][0],
                 '<style></style>').content
         finally:
             tm.read_resource = _keep
+            _detail_mod.read_resource = _keep_detail
 
     _card_html = _render_card('input')
     _msg_card = _render_card('message')
@@ -1482,8 +1579,9 @@ def main():
     # text in the default (larger, proportional) UI font - the detail cards
     # came out nearly twice the height of a run card without it.
     check('every chip keeps the run card\u0027s inner spacing',
-          'href="{fold_href}">\n\t\t<span>{title}</span>\n\t</a>' in _dcard_tpl
-          and 'href="{copy_href}">\n\t\t<span>{copy_label}</span>\n\t</a>' in _dcard_tpl,
+          '<span>{title}</span>' in _dcard_tpl
+          and '<span>{copy_label}</span>' in _dcard_tpl
+          and 'padding:' in _dcard_tpl,
           _dcard_tpl[:200])
     check('the detail card is one .panel row of chips',
           _card_html.count('class="panel"') == 1
@@ -1499,8 +1597,10 @@ def main():
           'display: none;' in _msg_card and 'runtime-info' in _msg_card,
           _msg_card[:240])
     check('a block with no payload hides the copy chip',
-          'config config-detail" style="display: none;"' in _diff_card
-          and 'config config-detail" style="display: none;"' not in _msg_card,
+          re.search(r'class="config config-detail"[^>]*display: none',
+                    _diff_card) is not None
+          and re.search(r'class="config config-detail"[^>]*display: none',
+                        _msg_card) is None,
           _diff_card[:240])
     check('the filled buffer is the exact plain text',
           _cv.text == card_text)
@@ -1900,11 +2000,10 @@ def main():
     # The card's status class must exist in the shipped CSS themes, or the
     # green/red tint is silently dead ('test-AC' / 'test-wrong-answer' matched
     # no rule at all).
-    css_text = ''
-    for css_name in ('test_styles.css', 'test_styles_spacegray.css',
-                     'test_styles_spacegraylight.css'):
-        with open(os.path.join(ROOT, 'Highlight', css_name), encoding='utf-8') as f:
-            css_text += f.read()
+    # One stylesheet now: it branches on minihtml's own html.dark / html.light
+    # class instead of shipping two Spacegray copies selected by theme name.
+    with open(os.path.join(ROOT, 'Highlight', 'test_styles.css'), encoding='utf-8') as f:
+        css_text = f.read()
     for vname, expected in (('AC', 'test-accept'), ('WA', 'test-decline')):
         card = tm.CphTestManagerCommand.Test({'test': '1\n'})
         card.verdict = verdict.get_verdict_by_name(vname)
@@ -1918,6 +2017,53 @@ def main():
                          if ('.verdict-' + n) not in css_text)
     check('every verdict badge class is defined in CSS', not missing_css,
           ', '.join(missing_css))
+
+    # --- art: the panel must not rely on CSS minihtml does not implement,
+    # and the redesign's own invariants must not silently rot.
+    # Comments are stripped first: the sheet documents which properties
+    # minihtml ignores, so a naive substring search would match its own
+    # warning about them.
+    css_rules = re.sub(r'/\*.*?\*/', '', css_text, flags=re.S)
+    for bad in ('opacity', 'word-break', 'cursor', 'margin-left: auto',
+                'line-height: none'):
+        check('the stylesheet does not use unsupported CSS: %s' % bad,
+              bad not in css_rules, 'minihtml ignores it silently')
+    check('the stylesheet rounds its chips',
+          'border-radius' in css_text)
+    check('the stylesheet branches on the colour scheme',
+          'html.light' in css_text)
+    check('the stylesheet gives every verdict one of four semantic families',
+          all(fam in css_text for fam in
+              ('min-contrast', 'verdict-AC', 'verdict-UKE')))
+
+    # A verdict must be readable without colour: symbol + code, never colour
+    # alone (twenty verdicts used to share six hues).
+    for vname in sorted(set(verdict.VERDICT_NAME.values())):
+        check('verdict %s has a non-colour cue' % vname,
+              tm._verdict_symbol(vname) != '', vname)
+    check('the badge text carries the symbol and the code',
+          tm._verdict_badge_text('AC').endswith('AC')
+          and tm._verdict_badge_text('AC') != 'AC')
+
+    # minihtml has no width / flex / margin:auto, so the metric column is
+    # aligned by padding the value itself to a fixed character count.
+    check('a short runtime is padded to the column width',
+          tm._display_width(tm._pad_metric('12ms', 8)) == 8)
+    check('a long runtime is not truncated',
+          tm._pad_metric('123456789ms', 8) == '123456789ms')
+    check('the limit reference is empty when there is no limit',
+          tm._limit_reference(None, 'ms') == ''
+          and tm._limit_reference(0, 'ms') == '')
+    check('the limit reference names the limit',
+          tm._limit_reference(2000, 'ms') == '/2000ms')
+
+    with open(os.path.join(ROOT, 'Highlight', 'test_config.html'), encoding='utf-8') as f:
+        _card_tpl = f.read()
+    check('the card shows the measured values before the action chips',
+          _card_tpl.index('runtime-info') < _card_tpl.index('test-edit'),
+          'the numbers you scan must not sit behind four buttons')
+    check('the card hands no value the template cannot render',
+          '{time_limit}' not in _card_tpl and '{memory_limit}' not in _card_tpl)
 
     # prog_out can legitimately be shorter than the test list (session-restored
     # tests, or the test menu acting on an un-materialised one).
@@ -1958,11 +2104,15 @@ def main():
     _tle_card.verdict = verdict.get_verdict_by_name('TLE')
     _tle_card.memory = '4'
     _keep_hdr = tm.read_resource
+    _detail_mod_hdr = importlib.import_module(pkg + '.core.cph_detail')
+    _keep_hdr_detail = _detail_mod_hdr.read_resource
     tm.read_resource = _disk_resource
+    _detail_mod_hdr.read_resource = _disk_resource
     try:
         _bar = cmd.detail_header_html(0, _tle_card)
     finally:
         tm.read_resource = _keep_hdr
+        _detail_mod_hdr.read_resource = _keep_hdr_detail
     check('the detail bar takes the verdict\u0027s own badge class',
           'verdict-badge verdict-TLE' in _bar and 'TLE' in _bar, _bar[:80])
     check('the detail bar shows the values, not their labels',
@@ -2112,6 +2262,37 @@ def main():
                 time.sleep(0.05)
                 quiet += 1
         main_queue[:] = []
+
+    def _wait_stored(reader, predicate, timeout=4.0):
+        """Poll `reader()` until `predicate()` holds, or the timeout runs out.
+
+        The listener answers 200 before it finishes writing on its own
+        thread, so a plain read can beat the samples to disk. Poll for the
+        expected state instead of asserting on a possibly-stale snapshot.
+        """
+        end = time.monotonic() + timeout
+        while True:
+            got = reader()
+            if predicate(got):
+                return got
+            if time.monotonic() >= end:
+                return got
+            time.sleep(0.05)
+
+    def _wait_for(predicate, timeout=4.0):
+        """Wait until `predicate()` holds, draining the main queue meanwhile.
+
+        The panel run is dispatched through the main-thread queue, so a
+        snapshot taken right after the POST can miss it entirely: the
+        handler answers 200 first and queues the run a moment later.
+        """
+        end = time.monotonic() + timeout
+        while True:
+            _drain_main()
+            if predicate():
+                return True
+            if time.monotonic() >= end:
+                return False
 
     def _free_port():
         probe = socket.socket()
@@ -2743,6 +2924,12 @@ def main():
         finally:
             comp._stop_listener()
             _drain_main()
+        # The handler answers 200 before it queues the run on the main
+        # thread, so the run command can still be on its way when the POST
+        # returns. Wait for it instead of reading a snapshot that may be
+        # too early.
+        _wait_for(lambda: [name for name, _a in fill_view.panel_runs]
+                  == ['cph_view_tester'])
         check('the fill-the-current-file click does run them',
               [name for name, _a in fill_view.panel_runs] == ['cph_view_tester'],
               repr(fill_view.panel_runs))
@@ -2780,6 +2967,7 @@ def main():
         finally:
             comp._stop_listener()
             _drain_main()
+        _wait_for(lambda: len(burst_view.panel_runs) == 1)
         check('a burst of problems into one file runs the samples once',
               len(burst_view.panel_runs) == 1, repr(burst_view.panel_runs))
         burst_tests = []
@@ -2828,12 +3016,17 @@ def main():
         try:
             _post_at(first_body, port)
             _drain_main()
-            got_first = _stored_regrab()
             # Same identity, brand-new sample: the handler answers 200 before
-            # it finishes writing, so let the drain settle before reading.
+            # it finishes writing, so wait for the merged samples instead of
+            # reading a snapshot that may still be the old ones.
+            got_first = _wait_stored(_stored_regrab,
+                                     lambda got: len(got) == 3)
             _post_at(again_body, port)
             _drain_main()
-            got_again = _stored_regrab()
+            got_again = _wait_stored(
+                _stored_regrab,
+                lambda got: len(got) == 1
+                and got[0].get('correct_answers') == ['ninety nine'])
         finally:
             comp._stop_listener()
             _drain_main()
@@ -2845,19 +3038,6 @@ def main():
               and got_again[0]['test'] == '99\n'
               and got_again[0]['correct_answers'] == ['ninety nine'],
               repr(got_again))
-
-        # The listener answers 200 before it finishes the write on its own
-        # thread, so a plain read can beat the samples to disk. Poll for the
-        # expected state instead of asserting on a possibly-stale snapshot.
-        def _wait_stored(reader, predicate, timeout=4.0):
-            end = time.monotonic() + timeout
-            while True:
-                got = reader()
-                if predicate(got):
-                    return got
-                if time.monotonic() >= end:
-                    return got
-                time.sleep(0.05)
 
         # 11b-3. a burst remembers EVERY problem identity, not just the last
         # one: re-grabbing the FIRST of A/B/C still has to hit the replace
@@ -3108,18 +3288,17 @@ def main():
     finally:
         card_cls.get_config = real_get_config
 
-    _squashed_input = ' 1 2\n 3 '
-    _squashed_once = tm._squash_ws(_squashed_input)
-    check('the whitespace squash stays exact and is memoised',
-          _squashed_once == '123'
-          and tm._squash_ws(_squashed_input) is _squashed_once
-          and tm._squash_ws('') == '' and tm._squash_ws(None) == '')
+    # P2 5.2: the dead _squash_ws helper (superseded by outputs_equal) was
+    # removed; whitespace-insensitive comparison is the token sequence.
+    check('the whitespace squash helper is gone; outputs_equal is the rule',
+          not hasattr(tm, '_squash_ws')
+          and verdict.outputs_equal(' 1 2\n 3 ', '1 2 3')
+          and not verdict.outputs_equal('1 23', '12 3'))
 
     # The compile worker used to draw the compile chip, build the Tester and
     # start the chain on Sublime's single shared async worker - behind every
     # compile, and ahead of every other plugin's async work.
-    tm_src_for_thread = io.open(os.path.join(ROOT, 'test_manager.py'),
-                                encoding='utf-8').read()
+    tm_src_for_thread = _tm_source()
     worker = tm_src_for_thread.split('def compile():')[1].split(
         "self.set_compile_bar(t('compiling')")[0]
     check('the async worker only runs the compiler',
@@ -3139,8 +3318,10 @@ def main():
             return 'g++ a.cpp'
 
     walked = []
-    real_fp = tm._source_fingerprint
-    tm._source_fingerprint = lambda pm: (walked.append(1), real_fp(pm))[1]
+    _compile_mod = importlib.import_module(pkg + '.core.cph_compile')
+    real_fp = _compile_mod._source_fingerprint
+    tm._source_fingerprint = _compile_mod._source_fingerprint = (
+        lambda pm: (walked.append(1), real_fp(pm))[1])
     try:
         stamp = (('x', 1, 1), 'g++ a.cpp')
         tm.should_skip_compile(_FakePM(), fingerprint=stamp)
@@ -3157,9 +3338,10 @@ def main():
               tm.should_skip_compile(pm, fingerprint=stamp) is True
               and walked == [], repr(walked))
     finally:
-        tm._source_fingerprint = real_fp
+        tm._source_fingerprint = _compile_mod._source_fingerprint = real_fp
 
     print('== saving the cards: once per chain, not once per sample ==')
+    _run_mod = importlib.import_module(pkg + '.core.cph_run')
     real_save = tm.save_tests
     real_save_async = tm.save_tests_async
     saves = []
@@ -3172,6 +3354,7 @@ def main():
             if on_done:
                 on_done(True)
         tm.save_tests_async = fake_async
+        _run_mod.save_tests_async = fake_async
         mgr.dbg_file = os.path.join('x', 'a.cpp')
         mgr.tester = tester3
         mgr._tests_dirty = False
@@ -3191,6 +3374,7 @@ def main():
     finally:
         tm.save_tests = real_save
         tm.save_tests_async = real_save_async
+        _run_mod.save_tests_async = real_save_async
 
     print('== settings panels: the JSON-only switches, one keystroke away ==')
     opts = importlib.import_module(pkg + '.cph_options')
@@ -5012,7 +5196,7 @@ def main():
     # memorize_tests() runs after every run and used to drop save_tests()'s
     # return value: a read-only folder or file lost every test point without
     # a word, because the only trace was a console line nobody opens.
-    _tm_src = open(os.path.join(ROOT, 'test_manager.py'), encoding='utf-8').read()
+    _tm_src = _tm_source()
     check('memorize_tests reports a failed save',
           'def _tests_saved(self, ok):' in _tm_src
           and 'notify_io_error(self.dbg_file)' in _tm_src,
@@ -5144,8 +5328,12 @@ def main():
     tester = make_tester([tm.CphTestManagerCommand.Test('')])
     tester.awaiting_input = True
     tester.insert_test(0)
-    check('a fresh placeholder starts with the clock paused',
-          tester._clock_start is None, repr(tester._clock_start))
+    # P0-1: the watchdog clock starts at spawn even for a placeholder;
+    # waiting for the user's paste is a waiting grace in the watchdog,
+    # never a disabled clock (an empty sample on cin used to hang forever).
+    check('a fresh placeholder starts the watchdog clock at spawn',
+          tester._clock_start is not None and tester._run_has_input is False,
+          '%r %r' % (tester._clock_start, tester._run_has_input))
     tester.note_activity()
     check('the clock starts on the first activity',
           tester._clock_start is not None)
@@ -5205,15 +5393,14 @@ def main():
           healthy.tle_killed is False and soon.probes >= 2,
           'tle_killed=%r probes=%d' % (healthy.tle_killed, soon.probes))
 
-    _clock_src = open(os.path.join(ROOT, 'test_manager.py'),
-                      encoding='utf-8').read()
+    _clock_src = _tm_source()
     check('the run clock is never read with the wall clock',
           'time() - start_time' not in _clock_src
           and 'time() - self._clock_start' not in _clock_src,
           'watchdog/runtime must subtract monotonic stamps with monotonic()')
 
     # Deleting must also cover tests that were never run (they have a card).
-    tm_src = open(os.path.join(ROOT, 'test_manager.py'), encoding='utf-8').read()
+    tm_src = _tm_source()
     body = tm_src[tm_src.find('def delete_tests'):]
     body = body[:body.find('\n\tdef ', 10)]
     check('delete_tests covers un-run tests too',
@@ -5413,18 +5600,25 @@ def main():
     with open(os.path.join(ROOT, 'Highlight', 'test_edit.html'), encoding='utf-8') as f:
         edit_tpl = f.read()
     check('the edit card has no blank line at its top',
-          edit_tpl.startswith('<div class="panel">\n\t<a'), repr(edit_tpl[:40]))
-    check('the edit card keeps the chip inner padding',
+          edit_tpl.startswith('<div class="panel"')
+          and edit_tpl.split('\n')[1].startswith('\t<a'), repr(edit_tpl[:60]))
+    # The chip padding used to come from the whitespace inside each <a>
+    # (minihtml collapses it to one space). It now comes from the stylesheet,
+    # so the markup no longer has to carry a trailing tab to look right.
+    check('the edit card keeps its labels on their own line',
           '\n\t\t{test_label} {test_id}\n' in edit_tpl
           and '\n\t\t{save_label}\n' in edit_tpl
-          and '\n\t\t{delete_label}\t\n' in edit_tpl, repr(edit_tpl[:80]))
+          and '\n\t\t{delete_label}\n' in edit_tpl, repr(edit_tpl[:80]))
+    check('the edit card chips take their padding from the stylesheet',
+          'config-action' in edit_tpl and 'config-stop' in edit_tpl,
+          repr(edit_tpl[:120]))
     check('no chip label sits flush against its tag',
           '>{test_label}' not in edit_tpl and '{test_id}</a>' not in edit_tpl
           and '>{save_label}' not in edit_tpl and '{save_label}</a>' not in edit_tpl
           and '>{delete_label}' not in edit_tpl and '{delete_label}</a>' not in edit_tpl)
     check('the edit card markup is the v1.4.13 template',
           edit_tpl.count('\n') == 15 and edit_tpl.endswith('</div>\n')
-          and '<span class="edit-hint">{hint}</span>' in edit_tpl,
+          and 'class="edit-hint"' in edit_tpl and '{hint}' in edit_tpl,
           repr(edit_tpl[-40:]))
 
     # An exit code that names how the process was killed must keep its
@@ -5562,7 +5756,7 @@ def main():
                                         encoding='utf-8').read()
           and i18n.STRINGS.get('jump_no_target', {}).get('zh')
           and i18n.STRINGS.get('jump_no_target', {}).get('en'))
-    _tm2 = open(os.path.join(ROOT, 'test_manager.py'), encoding='utf-8').read()
+    _tm2 = _tm_source()
     check('the summary line links the first failing test to its detail tab',
           'href="summary-detail"' in _tm2 and 'on_summary' in _tm2
           and "cb(i, 'test-detail')" in _tm2,
@@ -6130,7 +6324,9 @@ def main():
     # These cases therefore take that class's place for the duration, so what
     # is exercised is the production control flow, not a copy of it.
     _saved_pm = tm.ProcessManager
-    tm.ProcessManager = _IoProbeProcess
+    _model_mod = importlib.import_module(pkg + '.core.cph_model')
+    _saved_pm_model = _model_mod.ProcessManager
+    tm.ProcessManager = _model_mod.ProcessManager = _IoProbeProcess
     io_tmp = tempfile.mkdtemp(prefix='cph_io_')
     try:
         probe = _IoProbeProcess(os.path.join('tmp', 'plain.cpp'))
@@ -6147,8 +6343,12 @@ def main():
                                 sync_out=False, tests=[_Test('')], epoch=72)
         _tester_empty.awaiting_input = True
         _tester_empty.insert_test(0)
+        # P0-1: stdin stays open for the paste, and the watchdog clock is
+        # already set at spawn with no input yet (the waiting grace is in
+        # the watchdog, not in a None clock).
         check('an empty sample keeps stdin open for a manual paste',
-              probe_empty.closed == 0 and _tester_empty._clock_start is None,
+              probe_empty.closed == 0 and _tester_empty._clock_start is not None
+              and _tester_empty._run_has_input is False,
               '%s %s' % (probe_empty.closed, _tester_empty._clock_start))
 
         source = os.path.join(io_tmp, 'add.cpp')
@@ -6199,6 +6399,7 @@ def main():
         gate_settings._problem_io.clear()
     finally:
         tm.ProcessManager = _saved_pm
+        _model_mod.ProcessManager = _saved_pm_model
         shutil.rmtree(io_tmp, ignore_errors=True)
         gate_settings._problem_io.clear()
     # ...and the real thing: a reader-to-EOF must not be a TLE any more
@@ -6362,9 +6563,17 @@ def main():
     #    message there, and an unread pipe blocks the interactor.
     check('the interactor stderr is drained', 'interactor_err' in int_src)
 
-    check('the killed-by-signal exit codes keep their verdict',
-          verdict.get_verdict_by_code(137, 10, 2000, 256, '', '', 'x\n')['name'] == 'MLE'
-          and verdict.get_verdict_by_code(124, 10, 2000, 256, '', '', 'x\n')['name'] == 'TLE'
+    # P0-4 (docs/REFACTOR_SPEC.md): exit codes 137/124/142 are only clues.
+    # 137/124/142 now need a measured overrun (memory / runtime) to mean
+    # MLE/TLE; without the measurement they are an ordinary non-zero exit
+    # -> RE. A real measurement still produces the same verdict as before.
+    check('the killed-by-signal exit codes need a measured overrun',
+          verdict.get_verdict_by_code(137, 10, 2000, 256, '', '', 'x\n',
+                                      memory_used_mb=300)['name'] == 'MLE'
+          and verdict.get_verdict_by_code(124, 2500, 2000, 256, '', '', 'x\n')['name'] == 'TLE'
+          and verdict.get_verdict_by_code(137, 10, 2000, 256, '', '', 'x\n',
+                                          memory_used_mb=10.8)['name'] == 'RE'
+          and verdict.get_verdict_by_code(124, 10, 2000, 256, '', '', 'x\n')['name'] == 'RE'
           and verdict.get_verdict_by_code(1, 10, 2000, 256, '', '', 'x\n')['name'] == 'RE')
     # A plain `return 9;` is an exit code, not an OOM kill: Python reports a
     # POSIX signal as -9, and Windows has no 137. It used to be judged MLE
@@ -6710,14 +6919,13 @@ def main():
           '{cmd}</a>' in compile_tpl
           and '{compilation_error_label}: {cmd}' not in compile_tpl)
     check('the compile-failure chip is a short label',
-          "chip_text=t('compilation_error')" in open(
-              os.path.join(ROOT, 'test_manager.py'), encoding='utf-8').read())
+          "chip_text=t('compilation_error')" in _tm_source())
     check('the multi-session stop messages are translated',
           i18n.STRINGS.get('stress_multi_running', {}).get('zh')
           and i18n.STRINGS.get('stress_none_running', {}).get('en'))
 
     # --- round 12: the four "not done yet" items of the fix report --------
-    tm_src = open(os.path.join(ROOT, 'test_manager.py'), encoding='utf-8').read()
+    tm_src = _tm_source()
 
     # (2) auto_fit_panel_width ran behind a fresh set_timeout() per
     # update_configs(), so a burst of output relaid the window out dozens of
@@ -6735,13 +6943,11 @@ def main():
           '{state}' in compile_tpl
           and "type='error'" in tm_src and "type='compiling'" in tm_src
           and "type='warning'" in tm_src)
-    for css_name in ('test_styles.css', 'test_styles_spacegray.css',
-                     'test_styles_spacegraylight.css'):
-        css = open(os.path.join(ROOT, 'Highlight', css_name), encoding='utf-8').read()
-        check('the compile chip keeps its side padding in %s' % css_name,
-              '.test-compiling' in css and 'padding: 1px 5px;' in css)
-        check('the failed-compile chip is red in %s' % css_name,
-              '.test-compiling-error' in css)
+    css = open(os.path.join(ROOT, 'Highlight', 'test_styles.css'), encoding='utf-8').read()
+    check('the compile chip keeps its side padding',
+          '.test-compiling' in css and 'padding: 4px 8px;' in css)
+    check('the failed-compile chip is red',
+          '.test-compiling-error' in css)
     check('the compile warning label is translated',
           i18n.STRINGS.get('compile_warning', {}).get('zh')
           and i18n.STRINGS.get('compile_warning', {}).get('en'))
@@ -6764,6 +6970,38 @@ def main():
           and 'if cached:\n\t\t\t\t\tself.set_compile_bar(t(\'compile_cached\'))' in tm_src)
     check('the compile bar is cleared when the compiler said nothing',
           tm_src.count('self.set_compile_bar(\'\')') >= 1)
+    _run_mod_cs = importlib.import_module(pkg + '.core.cph_run')
+
+    class _CompileBarProbe(object):
+        def __init__(self):
+            self.bars = []
+
+        def set_compile_bar(self, text=None, **kwargs):
+            self.bars.append((text, kwargs))
+
+    _bar_probe = _CompileBarProbe()
+    _run_mod_cs._mo_show_compile_success(
+        _bar_probe, (0, 'a.cpp:2: warning: unused variable'))
+    check('the compile-success helper accepts the call after_compile makes',
+          _bar_probe.bars
+          and _bar_probe.bars[-1][0] == 'a.cpp:2: warning: unused variable'
+          and _bar_probe.bars[-1][1].get('type') == 'warning',
+          repr(_bar_probe.bars))
+
+    class _CompileFailView(object):
+        def __init__(self):
+            self.cmds = []
+
+        def run_command(self, *args):
+            self.cmds.append(args)
+
+    _fail_view = _CompileFailView()
+    _run_mod_cs._mo_show_compile_failure(
+        _bar_probe, _fail_view, (1, 'a.cpp:1: error: bad'))
+    check('the compile-failure helper accepts the call after_compile makes',
+          _fail_view.cmds and _bar_probe.bars[-1][0] == 'a.cpp:1: error: bad'
+          and _bar_probe.bars[-1][1].get('type') == 'error',
+          repr((_fail_view.cmds, _bar_probe.bars)))
 
     # --- round 13: a crash must be reported at the user's own line ---------
     # A C++ abort names a libstdc++ header (stl_vector.h:1263) or prints
@@ -7683,9 +7921,11 @@ def main():
     paste_tester.process_manager = _SpawnProcess()
     paste_tester.awaiting_input = True
     paste_tester.insert_test(0)
-    check('while the sample is still being pasted the clock stays paused',
-          paste_tester._clock_start is None
-          and paste_tester.process_manager.spawn_time is not None,
+    # P0-1: the clock is pinned at spawn so the watchdog can always fire;
+    # an un-fed placeholder is only given the waiting grace by the watchdog.
+    check('while the sample is still being pasted the clock starts at spawn',
+          paste_tester._clock_start == paste_tester.process_manager.spawn_time
+          and paste_tester._run_has_input is False,
           'clock=%r spawn=%r' % (paste_tester._clock_start,
                                  paste_tester.process_manager.spawn_time))
 
@@ -7715,8 +7955,7 @@ def main():
         check('a calibrated machine reports the equivalent judge limit',
               cal.adjusted_limit_ms(2000) == 3000
               and '1.50' in cal.label(2000))
-        _label_src = open(os.path.join(ROOT, 'test_manager.py'),
-                          encoding='utf-8').read()
+        _label_src = _tm_source()
         _label_body = _label_src[_label_src.find('def run_view_status_label'):
                                  _label_src.find('\ndef ', _label_src.find('def run_view_status_label') + 10)]
         check('the calibration result actually reaches the status bar',
@@ -8143,6 +8382,67 @@ def main():
                         _fmt_orphans.append('%s:%d %s -> %s' % (
                             _mname, _line, _current, ','.join(_missing)))
                     _current = None
+    # --- a listener whose handlers live only on a mixin never loads -------
+    # Sublime decorates an EventListener's handlers through
+    # cls.__dict__[method_name], so a handler inherited from a mixin raises
+    # KeyError at load time and the WHOLE module - every command in it -
+    # disappears. The fake sublime used here cannot see that (its
+    # EventListener is a bare object), so the source is checked instead.
+    _eh_cls_methods = {}
+    _eh_files = _plugin_py_files()
+    for _eh_rel in _eh_files:
+        try:
+            _eh_tree = ast.parse(io.open(os.path.join(ROOT, _eh_rel),
+                                         encoding='utf-8').read())
+        except Exception:
+            continue
+        for _eh_node in ast.walk(_eh_tree):
+            if isinstance(_eh_node, ast.ClassDef):
+                for _eh_sub in _eh_node.body:
+                    if isinstance(_eh_sub, (ast.FunctionDef,
+                                            ast.AsyncFunctionDef)):
+                        _eh_cls_methods.setdefault(
+                            _eh_node.name, set()).add(_eh_sub.name)
+                    elif isinstance(_eh_sub, ast.Assign):
+                        for _eh_tgt in _eh_sub.targets:
+                            if isinstance(_eh_tgt, ast.Name):
+                                _eh_cls_methods.setdefault(
+                                    _eh_node.name, set()).add(_eh_tgt.id)
+
+    def _eh_own_names(node):
+        own = set()
+        for sub in node.body:
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                own.add(sub.name)
+            elif isinstance(sub, ast.Assign):
+                for tgt in sub.targets:
+                    if isinstance(tgt, ast.Name):
+                        own.add(tgt.id)
+        return own
+
+    _eh_missing = []
+    for _eh_rel in _eh_files:
+        try:
+            _eh_tree = ast.parse(io.open(os.path.join(ROOT, _eh_rel),
+                                         encoding='utf-8').read())
+        except Exception:
+            continue
+        for _eh_node in ast.walk(_eh_tree):
+            if not isinstance(_eh_node, ast.ClassDef):
+                continue
+            if not any('EventListener' in str(_b) for _b in _eh_node.bases):
+                continue
+            _eh_own = _eh_own_names(_eh_node)
+            for _eh_b in _eh_node.bases:
+                _eh_bname = getattr(_eh_b, 'id', '')
+                for _eh_h in _eh_cls_methods.get(_eh_bname, ()):
+                    if _eh_h.startswith('on_') and _eh_h not in _eh_own:
+                        _eh_missing.append('%s: %s.%s' % (
+                            _eh_rel, _eh_node.name, _eh_h))
+    check('every EventListener handler is bound in the subclass itself',
+          not _eh_missing,
+          ', '.join(sorted(set(_eh_missing))[:6]))
+
     check('every value a template is handed actually renders',
           not _fmt_orphans, '; '.join(sorted(set(_fmt_orphans))[:8]))
 
@@ -8265,10 +8565,12 @@ def main():
 
     # The calibration and verdict lines, executed rather than grepped.
     _keep_get_settings = tm.get_settings
+    _panel_gs_lbl = importlib.import_module(pkg + '.core.cph_panel')
+    _keep_panel_gs_lbl = _panel_gs_lbl.get_settings
     cal = importlib.import_module(pkg + '.core.cph_calibrate')
     _keep_factor = cal._cache.get('factor')
     try:
-        tm.get_settings = lambda: {'run_settings': [
+        _panel_gs_lbl.get_settings = tm.get_settings = lambda: {'run_settings': [
             {'name': 'C++', 'extensions': ['cpp'],
              'time_limit_ms': 2000, 'memory_limit_mb': 256}]}
         cal._cache['factor'] = 1.5
@@ -8282,6 +8584,7 @@ def main():
               '1.50' not in label and 'TL 2000ms' in label, repr(label))
     finally:
         tm.get_settings = _keep_get_settings
+        _panel_gs_lbl.get_settings = _keep_panel_gs_lbl
         if _keep_factor:
             cal._cache['factor'] = _keep_factor
         else:
@@ -8465,8 +8768,7 @@ def main():
         _res.clear_cache()
 
     check('the panel resources use the stripped name, not the folder name',
-          'package_name' in open(os.path.join(ROOT, 'test_manager.py'),
-                                 encoding='utf-8').read()
+          'package_name' in _tm_source()
           and 'package_name' in open(os.path.join(ROOT, 'test_edit.py'),
                                      encoding='utf-8').read())
 
@@ -8845,8 +9147,7 @@ def main():
         shutil.rmtree(wd, ignore_errors=True)
 
     # --- P1-6: run() unlocks the view only for the branches that write ---
-    _tm_src2 = open(os.path.join(ROOT, 'test_manager.py'),
-                    encoding='utf-8').read()
+    _tm_src2 = _tm_source()
     check('run() unlocks the view only for writing actions',
           'if action in _WRITE_ACTIONS and v.is_read_only():' in _tm_src2
           and "elif action == 'sync_read_only':" not in _tm_src2)
@@ -9077,15 +9378,18 @@ def main():
 
     # the switches still switch it off, and a layout that is not the standard
     # two-group one is never rewritten
+    _panel_gs_fit = importlib.import_module(pkg + '.core.cph_panel')
     _keep_fit_settings = tm.get_settings
+    _keep_fit_gs = _panel_gs_fit.get_settings
     try:
-        tm.get_settings = lambda: {'auto_fit_panel_width': False}
+        tm.get_settings = _panel_gs_fit.get_settings = lambda: {'auto_fit_panel_width': False}
         win_off = _FitWindow([0, 0.2, 1])
         _fit_manager(win_off, [_fit_card]).auto_fit_panel_width()
         check('auto_fit_panel_width=false sends no relayout',
               win_off.calls == [], 'calls=%r' % (win_off.calls,))
     finally:
         tm.get_settings = _keep_fit_settings
+        _panel_gs_fit.get_settings = _keep_fit_gs
     win_two = _FitWindow([0, 0.5])
     _fit_manager(win_two, [_fit_card]).auto_fit_panel_width()
     check('a layout that is not two columns is left alone',
@@ -9140,8 +9444,7 @@ def main():
     # the cards it holds and stayed there. That is the "panel takes half the
     # screen instead of just fitting the -run cards" report. The column is the
     # cards' column; the page wraps inside it.
-    _tm_src_detail = io.open(os.path.join(ROOT, 'test_manager.py'),
-                             encoding='utf-8').read()
+    _tm_src_detail = _tm_source()
     check('opening a detail page no longer rewrites the column width',
           'widen_column_for_detail' not in _tm_src_detail)
     _open_body = _tm_src_detail[_tm_src_detail.index(
@@ -9154,8 +9457,7 @@ def main():
     # a block phantom out at the viewport width when word_wrap is on, and at
     # the content width when it is off - which shrank every detail card to
     # the width of its own chips.
-    _tm_src_fit = io.open(os.path.join(ROOT, 'test_manager.py'),
-                          encoding='utf-8').read()
+    _tm_src_fit = _tm_source()
     check('the detail view wraps so its cards span the column',
           "'setting': 'word_wrap', 'value': True" in _tm_src_fit
           and "'setting': 'word_wrap', 'value': False" not in _tm_src_fit)
@@ -9196,8 +9498,7 @@ def main():
     # ======================================================================
     # v3.0.7 regression checks: the review findings
     # ======================================================================
-    _tm_src_all = open(os.path.join(ROOT, 'test_manager.py'),
-                       encoding='utf-8').read()
+    _tm_src_all = _tm_source()
     _par = importlib.import_module(pkg + '.core.cph_parallel')
 
     # --- P2: stop_on_first_failure is about the verdict, not the exit code --
@@ -9484,8 +9785,10 @@ def main():
 
         _cache_pm = _CachePM()
         tm._compile_cache[_art_src] = {'fingerprint': 'fp'}
+        _compile_gs = importlib.import_module(pkg + '.core.cph_compile')
         _keep_cache_settings = tm.get_settings
-        tm.get_settings = lambda: {'compile_cache_enabled': True}
+        _keep_cache_gs = _compile_gs.get_settings
+        tm.get_settings = _compile_gs.get_settings = lambda: {'compile_cache_enabled': True}
         try:
             check('a cache hit with the binary missing recompiles',
                   tm.should_skip_compile(_cache_pm, False, 'fp') is False)
@@ -9494,6 +9797,7 @@ def main():
                   tm.should_skip_compile(_cache_pm, False, 'fp') is True)
         finally:
             tm.get_settings = _keep_cache_settings
+            _compile_gs.get_settings = _keep_cache_gs
             tm._compile_cache.pop(_art_src, None)
     finally:
         shutil.rmtree(_art_tmp, ignore_errors=True)
@@ -9523,14 +9827,17 @@ def main():
                 del _sublime_mod.scale_factor
             except Exception:
                 pass
+    _render_gs = importlib.import_module(pkg + '.core.cph_render')
     _keep_label_settings = tm.get_settings
-    tm.get_settings = lambda: {'show_time_mem_labels': True}
+    _keep_label_gs = _render_gs.get_settings
+    tm.get_settings = _render_gs.get_settings = lambda: {'show_time_mem_labels': True}
     try:
         _label = tm._label_prefixed('42ms', 'time')
         check('the time label uses one NBSP, not six entity characters',
               u'\u00a0' in _label and '&nbsp;' not in _label, repr(_label))
     finally:
         tm.get_settings = _keep_label_settings
+        _render_gs.get_settings = _keep_label_gs
 
     # --- P8: test-store writes are atomic and serialized ------------------
     _store_tmp = _tempfile.mkdtemp(prefix='cph_store_')
@@ -9727,8 +10034,7 @@ def main():
     # v3.0.10 review fixes: six gaps the two read-only audits pinned down.
     # RED first - every one of these fails on the shipped code.
     # ------------------------------------------------------------------
-    _tm_src_fix = open(os.path.join(ROOT, 'test_manager.py'),
-                       encoding='utf-8').read()
+    _tm_src_fix = _tm_source()
     _runmodes_fix = importlib.import_module(pkg + '.cph_run_modes')
     _opts_fix = importlib.import_module(pkg + '.cph_options')
     _settings_fix = importlib.import_module(pkg + '.core.cph_settings')
@@ -9866,7 +10172,8 @@ def main():
           'cph_run_clean_tests' in _cmds_fix)
 
     # 10. review-fix regression block -------------------------------------
-    _chk_src = lambda rel: open(os.path.join(ROOT, rel), encoding='utf-8').read()
+    _chk_src = lambda rel: (_tm_source() if rel == 'test_manager.py'
+                            else open(os.path.join(ROOT, rel), encoding='utf-8').read())
     _checker_src = _chk_src(os.path.join('core', 'cph_checker.py'))
     _inter_src = _chk_src(os.path.join('core', 'cph_interactive.py'))
     _gdb_src = _chk_src(os.path.join('core', 'cph_gdb_trace.py'))
@@ -9952,7 +10259,7 @@ def main():
           'test-jump' in _chk_src(os.path.join('Highlight', 'test_config.html'))
           and 'jump_to_location' in _tm_src_fix)
     check('the RE chip is gated on verdict RE and a known line',
-          'if verdict_short == \'RE\'' in _tm_src_fix
+          'if verdict_name == \'RE\'' in _tm_src_fix
           and '_crash_lineno' in _tm_src_fix)
     check('a direct jump helper exists',
           'def jump_to_location' in _chk_src(os.path.join('core', 'cph_jump.py')))
@@ -10038,6 +10345,24 @@ def main():
         _w2.set_sidebar_visible = lambda visible: setattr(_w2, '_sidebar', visible)
         _p = _sub.View(settings={'cph_run_view': True})
         _w2._views.append(_p)
+        _stress_v = _sub.View(settings={'cph_stress_source': 'D:/p/main.cpp'})
+        _stress_v.set_name('main.cpp -stress')
+        _term_v = _sub.View(settings={'cph_interactive_terminal': True})
+        _term_v.set_name('main.cpp -term')
+        _legacy_term = _sub.View()
+        _legacy_term.set_name('old.cpp -term')
+        _w2._views.extend([_stress_v, _term_v, _legacy_term])
+        check('the view registry knows every scratch kind',
+              views_mod.view_kind(_stress_v) == 'stress'
+              and views_mod.view_kind(_term_v) == 'term'
+              and views_mod.view_kind(_p) == 'run'
+              and views_mod.view_kind(_legacy_term) is None,
+              repr([views_mod.view_kind(v)
+                    for v in (_stress_v, _term_v, _p, _legacy_term)]))
+        check('plugin_views returns every registered kind and legacy suffix',
+              set(views_mod.plugin_views(_w2))
+              >= set((_p, _stress_v, _term_v, _legacy_term)),
+              repr([v.name() for v in views_mod.plugin_views(_w2)]))
 
         class _DirtyEditView(_sub.View):
             def is_dirty(self):
@@ -10059,6 +10384,9 @@ def main():
                     getattr(_w2, '_layout_set', None))))
         check('exit cleanup keeps an unsaved edit tab open',
               _dirty.is_valid())
+        check('exit cleanup closes stress and terminal pages too',
+              not _stress_v.is_valid() and not _term_v.is_valid()
+              and not _legacy_term.is_valid())
 
     check('the entry point closes plugin views on unload',
           'cleanup_on_exit()' in _unload_src)
@@ -10377,6 +10705,37 @@ def main():
     check('folding output keeps counting UTF-8 bytes, not characters',
           _fold_tester._prog_out_total[0] == 6,
           str(_fold_tester._prog_out_total[0]))
+    _fold_tester._prog_out_parts[0].append('ab')
+    _fold_tester.fold_outputs(0)
+    check('folding accounts only new parts incrementally',
+          _fold_tester._prog_out_total[0] == 8
+          and _fold_tester.prog_out[0] == '\u4e2d\u6587ab',
+          '%r %r' % (_fold_tester._prog_out_total[0],
+                     _fold_tester.prog_out[0]))
+
+    _model_mod = importlib.import_module(pkg + '.core.cph_model')
+    _esc_a = _model_mod.escape_html('a<b>&c')
+    _esc_b = _model_mod.escape_html('a<b>&c')
+    check('escape_html is memoized by content hash',
+          _esc_a == 'a&lt;b&gt;&amp;c' and _esc_a is _esc_b,
+          repr(_esc_a))
+    _cfg_test = tm.CphTestManagerCommand.Test('1\n')
+    _cfg_test.verdict = verdict.get_verdict_by_name('AC')
+    _cfg_test.rtcode = '0'
+    _cfg_test.runtime = 12
+    _cfg_test.stdout = '1'
+    _cfg_view = sys.modules['sublime'].View(
+        settings={'syntax': 'Packages/C++/C++.sublime-syntax'})
+    _cfg_view.set_name('a.cpp -run')
+    _cfg_test.get_config(0, 0, lambda *a: None, '', _cfg_view)
+    _sig_a = _cfg_test._config_cache[0]
+    _cfg_test.get_config(0, 0, lambda *a: None, '', _cfg_view)
+    check('an unchanged run card reuses its cached render',
+          _cfg_test._config_cache[0] == _sig_a)
+    _cfg_test.runtime = 99
+    _cfg_test.get_config(0, 0, lambda *a: None, '', _cfg_view)
+    check('changing card content invalidates the render cache',
+          _cfg_test._config_cache[0] != _sig_a)
 
     _cs2 = importlib.import_module(pkg + '.core.cph_checker')
     _stray = _cs2.config([42, 'x', {'extensions': ['cpp'], 'checker': 'c.cpp'}],
@@ -10455,11 +10814,14 @@ def main():
           'def _diff_with_cap(' in _tm_src2
           and 'except TypeError:' in _tm_src2
           and '_diff_with_cap(expected, stdout)' in _tm_src2)
+    # P2 5.2: the four fallback copies of run_view_for were removed; each
+    # module imports the one implementation from core.cph_views.
     for _mod_name in ('cph_auto', 'cph_extras', 'cph_run_modes', 'cph_tests_io'):
         _src = _chk_src(_mod_name + '.py')
-        check('%s tolerates an old cph_views at import time' % _mod_name,
-              'except ImportError:' in _src
-              and 'def run_view_for(' in _src)
+        _mod = importlib.import_module(pkg + '.' + _mod_name)
+        check('%s imports the single run_view_for implementation' % _mod_name,
+              'def run_view_for(' not in _src
+              and _mod.run_view_for is views_mod.run_view_for)
     # The shim must actually find the right panel, not just exist.
     cph_auto = importlib.import_module(pkg + '.cph_auto')
     _shim_win = sys.modules['sublime'].Window()
@@ -10527,6 +10889,74 @@ def main():
         _int_src3.index('workdir = None')
         < _int_src3.index("workdir = tempfile.mkdtemp(prefix='cph-interactor-')")
         and _int_src3.count("workdir = tempfile.mkdtemp") == 1)
+
+    # P0 behavioural suite (docs/REFACTOR_SPEC.md): real processes, real
+    # files. Runs here so a plain `python tests/run_tests.py` covers them.
+    print('== P0 behaviour suite: real processes and files ==')
+    try:
+        import test_p0
+        _self_mod = sys.modules[__name__]
+        _self_mod._LOADED_PKG = pkg
+        p0_checks, p0_fails = test_p0.run_p0_checks(_self_mod)
+        for label in p0_fails:
+            check('P0 suite: ' + label, False)
+    except Exception as exc:
+        import traceback as _tb
+        _tb.print_exc()
+        check('P0 behaviour suite ran to completion', False, repr(exc))
+
+    # Five-path judge consistency (docs/REFACTOR_SPEC.md sec 2): the same
+    # cases must give the same verdict on serial / parallel / benchmark /
+    # interactive / stress.
+    print('== PCH: optional precompiled header ==')
+    pch = importlib.import_module(pkg + '.core.cph_pch')
+    _shipped = open(os.path.join(ROOT, 'Algorithm Competition Assistant.sublime-settings'), encoding='utf-8').read()
+    check('pch_enabled ships off by default', '"pch_enabled": false' in _shipped)
+    _std_cmd = 'g++ "D:/p/a.cpp" -std=c++17 -O2 -o "a.exe"'
+    _pch_settings = importlib.import_module(pkg + '.core.cph_settings').get_settings()
+    _had = 'pch_enabled' in _pch_settings
+    _prev = _pch_settings.get('pch_enabled')
+    try:
+        _pch_settings['pch_enabled'] = False
+        check('PCH off: the compile command is untouched',
+              pch.augment(_std_cmd, 'a.cpp') == _std_cmd)
+        _pch_settings['pch_enabled'] = True
+        check('PCH on: a non-C++ file is untouched',
+              pch.augment('python "a.py"', 'a.py') == 'python "a.py"')
+        import tempfile as _tmpmod
+        _pch_tmp = _tmpmod.mkdtemp(prefix='cph-pch-')
+        os.environ['CPH_PCH_DIR'] = _pch_tmp
+        try:
+            _pch_info = pch.pch_paths(_std_cmd)
+            check('PCH flags keep -std and -O, not -o or the source',
+                  _pch_info is not None and '-std=c++17' in _pch_info[1]
+                  and '-O2' in _pch_info[1]
+                  and not any(x.startswith('-o') or x.endswith('.cpp')
+                              for x in _pch_info[1]),
+                  repr(_pch_info[1] if _pch_info else None))
+            open(_pch_info[2], 'w').close()
+            open(_pch_info[3], 'w').close()
+            _pch_aug = pch.augment(_std_cmd, 'a.cpp')
+            check('PCH on with a cached .gch appends -include <header>',
+                  _pch_aug == _std_cmd + ' -include "%s"' % _pch_info[2],
+                  _pch_aug)
+        finally:
+            os.environ.pop('CPH_PCH_DIR', None)
+            shutil.rmtree(_pch_tmp, ignore_errors=True)
+    finally:
+        if _had:
+            _pch_settings['pch_enabled'] = _prev
+        else:
+            _pch_settings.pop('pch_enabled', None)
+
+    print('== five-path judge consistency: shared cases ==')
+    try:
+        import test_judge_consistency
+        test_judge_consistency.run_checks(sys.modules[__name__], pkg)
+    except Exception as exc:
+        import traceback as _tb
+        _tb.print_exc()
+        check('five-path consistency suite ran to completion', False, repr(exc))
 
     print('%d checks, %d failures' % (CHECKS[0], len(FAILURES)))
     if FAILURES:

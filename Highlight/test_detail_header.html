@@ -1,18 +1,18 @@
-<div class="panel">
-	<a class="test {test_type}">
-		<span class="verdict-badge {verdict_class}">{verdict_short}</span>
+<div class="panel" style="padding: 2px 4px; background-color: {row_bg};">
+	<a class="test {test_type}" style="color: color(var(--foreground)); padding: 0px; margin-right: 8px;">
+		<span class="verdict-badge {verdict_class}" style="background-color: {verdict_bg}; color: {verdict_fg}; padding: 1px 5px; margin-right: 6px; font-weight: bold;">{verdict_short}</span>
 		{test_label} {test_id}
 	</a>
 
 	<a class="config">
-		<i class="runtime-info" style="padding: 1px 5px; position: relative; font-style: normal">{runtime}</i>
+		<i class="runtime-info" style="font-style: normal">{runtime}</i>
 	</a>
 
 	<a class="config" style="display: {memory_display};">
-		<i class="memory-info" style="padding: 1px 5px; position: relative; font-style: normal">{memory}</i>
+		<i class="memory-info" style="font-style: normal">{memory}</i>
 	</a>
 
-	<a class="config" href="detail-close" style="color: var(--redish);">
+	<a class="config config-action" href="detail-close" style="color: var(--redish); padding: 0px;">
 		<span>&#10005;</span>
 	</a>
 </div>

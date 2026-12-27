@@ -1,36 +1,36 @@
-<div class="testcase-panel">
-	<div class="testcase-header">
-		<span class="verdict-badge {verdict_class}">{verdict_short}</span>
-		<span>{test_label} {test_id}</span>
-		<i class="runtime-info" style="font-style: normal; padding: 1px 3px;">{runtime}</i>
-		<i class="memory-info" style="display: {memory_display}; font-style: normal; padding: 1px 3px;">{memory}</i>
-		<a class="config" href="test-close-detail" style="margin-left: auto; color: var(--redish);">&#10005;</a>
+<div class="testcase-panel" style="padding: 4px 6px;">
+	<div class="testcase-header" style="margin-bottom: 4px;">
+		<span class="verdict-badge {verdict_class}" style="background-color: {verdict_bg}; color: {verdict_fg}; padding: 1px 5px; margin-right: 6px; font-weight: bold;">{verdict_short}</span>
+		<span style="color: color(var(--foreground));">{test_label} {test_id}</span>
+		<i class="runtime-info" style="font-style: normal; padding: 0px; margin-right: 8px; color: color(var(--foreground) alpha(0.62));">{runtime}</i>
+		<i class="memory-info" style="display: {memory_display}; font-style: normal; padding: 0px; margin-right: 8px; color: color(var(--foreground) alpha(0.62));">{memory}</i>
+		<div style="text-align: right;"><a class="config config-action" href="test-close-detail" style="color: var(--redish); padding: 0px;">&#10005;</a></div>
 	</div>
 
 	<div class="testcase-content">
-		<div class="testcase-section" style="display: {input_display};">
-			<div class="testcase-section-title">{input_label}:</div>
-			<div class="testcase-io">{input}</div>
+		<div class="testcase-section" style="display: {input_display}; margin-top: 6px;">
+			<div class="testcase-section-title" style="color: color(var(--foreground) alpha(0.62)); font-weight: bold; margin-bottom: 1px;">{input_label}</div>
+			<div class="testcase-io" style="white-space: pre-wrap; background-color: color(var(--background) alpha(0.45)); padding: 2px 4px;">{input}</div>
 		</div>
 
-		<div class="testcase-section" style="display: {expected_display};">
-			<div class="testcase-section-title">{expected_label}:</div>
-			<div class="testcase-io">{expected}</div>
+		<div class="testcase-section" style="display: {expected_display}; margin-top: 6px;">
+			<div class="testcase-section-title" style="color: color(var(--foreground) alpha(0.62)); font-weight: bold; margin-bottom: 1px;">{expected_label}</div>
+			<div class="testcase-io" style="white-space: pre-wrap; background-color: color(var(--background) alpha(0.45)); padding: 2px 4px;">{expected}</div>
 		</div>
 
-		<div class="testcase-section">
-			<div class="testcase-section-title">{actual_output_label}:</div>
-			<div class="testcase-io">{stdout}</div>
+		<div class="testcase-section" style="margin-top: 6px;">
+			<div class="testcase-section-title" style="color: color(var(--foreground) alpha(0.62)); font-weight: bold; margin-bottom: 1px;">{actual_output_label}</div>
+			<div class="testcase-io" style="white-space: pre-wrap; background-color: color(var(--background) alpha(0.45)); padding: 2px 4px;">{stdout}</div>
 		</div>
 
-		<div class="testcase-section-stderr" style="display: {stderr_display};">
-			<div class="testcase-section-title">{error_output_label}:</div>
-			<div class="testcase-io">{stderr}</div>
+		<div class="testcase-section-stderr" style="display: {stderr_display}; margin-top: 6px;">
+			<div class="testcase-section-title" style="color: color(var(--foreground) alpha(0.62)); font-weight: bold; margin-bottom: 1px;">{error_output_label}</div>
+			<div class="testcase-io" style="white-space: pre-wrap; background-color: color(var(--background) alpha(0.45)); padding: 2px 4px;">{stderr}</div>
 		</div>
 
-		<div class="testcase-section" style="display: {message_display};">
-			<div class="testcase-section-title">{message_label}:</div>
-			<div class="testcase-io">{message}</div>
+		<div class="testcase-section" style="display: {message_display}; margin-top: 6px;">
+			<div class="testcase-section-title" style="color: color(var(--foreground) alpha(0.62)); font-weight: bold; margin-bottom: 1px;">{message_label}</div>
+			<div class="testcase-io" style="white-space: pre-wrap; background-color: color(var(--background) alpha(0.45)); padding: 2px 4px;">{message}</div>
 		</div>
 	</div>
 </div>

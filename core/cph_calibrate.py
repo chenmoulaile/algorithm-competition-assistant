@@ -139,7 +139,8 @@ def measure(workdir=None, compile_cmd=DEFAULT_COMPILE_CMD, compiler='g++'):
 
 		cmd = compile_cmd.replace('{src}', src).replace('{exe}', exe)
 		try:
-			compile_proc = subprocess.Popen(
+			from . import cph_proc
+			compile_proc = cph_proc.popen(
 				cmd, shell=True, stdout=subprocess.PIPE,
 				stderr=subprocess.STDOUT, startupinfo=hidden_startupinfo(),
 				start_new_session=(os.name != 'nt'))
@@ -158,7 +159,7 @@ def measure(workdir=None, compile_cmd=DEFAULT_COMPILE_CMD, compiler='g++'):
 
 		started = time.monotonic()
 		try:
-			run = subprocess.Popen([exe], stdout=subprocess.DEVNULL,
+			run = cph_proc.popen([exe], stdout=subprocess.DEVNULL,
 								   stderr=subprocess.DEVNULL,
 								   startupinfo=hidden_startupinfo(),
 								   start_new_session=(os.name != 'nt'))

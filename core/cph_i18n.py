@@ -764,6 +764,10 @@ STRINGS = {
         'zh': '对拍失败: 第 {round} 轮你的程序异常退出（退出码 {code}）',
         'en': 'stress failed: your program died at round {round} (exit code {code})',
     },
+    'stress_user_mle': {
+        'zh': '对拍失败: 第 {round} 轮你的程序内存超限（实测 {used} MB > 限额 {limit} MB）',
+        'en': 'stress failed: your program exceeded the memory limit at round {round} ({used} MB > {limit} MB)',
+    },
     'stress_stderr_for': {
         'zh': '{program} 的错误输出 (stderr)',
         'en': '{program} stderr',

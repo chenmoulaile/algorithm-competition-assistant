@@ -1,0 +1,24 @@
+<div class="panel" style="padding: 5px 10px; margin-bottom: 3px; background-color: {row_bg}; border-left-width: 4px; border-left-style: solid; border-left-color: {verdict_fg};">
+	<a class="test {test_type}" href="test-click" style="color: color(var(--foreground)); padding: 0px; margin-right: 10px;">
+		<span class="verdict-badge {verdict_class}" style="color: {verdict_fg}; padding: 0px; margin-right: 6px; font-weight: bold;">{verdict_short}</span>
+		{test_label} {test_id}
+	</a>
+
+	<a class="config" style="padding: 0px; margin-right: 12px; color: {time_color};">
+		<i class="runtime-info" style="font-style: normal">{runtime}</i>
+	</a>
+
+	<a class="config" style="display: {memory_display}; padding: 0px; margin-right: 12px; color: {mem_color};">
+		<i class="memory-info" style="font-style: normal">{memory}</i>
+	</a>
+
+	<a class="config config-action" href="test-edit" style="color: color(var(--foreground) alpha(0.45)); padding: 0px; margin-right: 9px;">{edit_label}</a>
+
+	<a class="config config-run" href="test-run" style="color: color(var(--foreground) alpha(0.80)); padding: 0px; margin-right: 9px;">{run_label}</a>
+
+	<a class="config config-detail" href="test-detail" style="color: color(var(--foreground) alpha(0.45)); padding: 0px; margin-right: 9px;">{detail_label}</a>
+
+	<a class="config config-jump" style="display: {rejump_display}; color: var(--redish); padding: 0px; margin-right: 9px;" href="test-jump" title="{rejump_title}">{rejump_label}</a>
+
+	<div style="display: {diff_display}; color: var(--redish); padding: 2px 0px 0px 0px;">{diff_hint}</div>
+</div>

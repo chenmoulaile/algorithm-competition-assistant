@@ -3,7 +3,81 @@
 按版本从新到旧。每条记的是用户能看到的变化，以及影响使用的修复。装了什么、怎么配，
 见 [README_CN.md](README_CN.md)。
 
-当前版本：v5.1.0。回归测试 1228 项。
+当前版本：v6.0.0。回归测试 1310 项。
+
+---
+
+# v6.0.0
+
+判题口径统一、界面重做与 P0/P1 修复（docs/REFACTOR_SPEC.md 阶段 0–4）。
+
+【界面】
+
+- 面板重新设计，新增三套主题，用设置项 `panel_theme` 切换：
+  - `modern`（默认，"安静"）：全部通过时面板不铺底色、不抢注意力；只有失败行整行变红，
+    耗时/内存接近时限才变色，WA 卡片直接写出第一处差异（如 `L1: 10 ≠ 11`）。
+  - `rail`（"竖轨"）：颜色只出现在每行左侧一条 4px 竖轨上，其余全部安静；一列竖轨从上到下
+    排下来，判定一眼扫完，全过时是一排细绿轨。
+  - `classic`：原版外观与配色，与 5.1.0 完全一致（逐字节保留），随时可以切回去。
+  三个主题功能完全相同，只差外观；改完重新 Run 一次即可看到效果。
+- 差异高亮不再"看不见"：以前着色依赖 `region.greenish` / `region.redish` 两个 scope，
+  用户的配色方案里没有定义它们时，差异就完全不显示。现在额外用所有配色方案都有的
+  `markup.inserted` / `markup.deleted` 兜底。
+- RE 的"跳到崩溃行"芯片恢复可用（按原始判定名判断，不再被重写过的短判定名挡住）。
+
+【判定】
+
+- 新增统一判题内核 `core/cph_judge.py`：串行 / 并行 / 交互 / 对拍 / benchmark 共用同一套
+  判定规则，同样输入在五条路径上结论一致（`tests/test_judge_consistency.py` 35 项行为测试
+  覆盖 AC/WA/RE/MLE/OLE/TLE/SK）。
+- 空测试点（无输入、占位等待）不再挂起面板：看门狗计时从进程启动开始，等待粘贴只给上限
+  10 秒的宽限，阻塞在 cin 的程序一定会被结束并判 TLE。
+- 返回 137 / 124 / 142 不再无条件判 MLE / TLE：只有实测内存 / 耗时超限才算，否则按 RE。
+- 交互题：Windows 崩溃退出码统一判 RE；选手输出受 max_output_bytes 限制；内存超限在
+  比较前判定为 MLE。
+- 对拍：加入内存采样（OS 峰值）；内存超限会在对拍结果中明确指出；输出截断仍会停止并说明。
+- 修改正确答案后重判会沿用该测试点保存的 rtcode / runtime / memory / capped，
+  不再一律当作 AC 重判。
+
+【进程与文件】
+
+- Windows：子进程启动时临时设置错误模式（不弹 WER 对话框），崩溃程序约 0.3 秒内判 RE
+  （此前约 5 秒后判成 TLE）；宿主错误模式在启动前后保存并恢复。
+- 所有结束进程的路径先检查进程是否已退出（poll），避免 PID 复用时误杀。
+- 测试数据 / 统计 / 设置读取支持 UTF-8 BOM；非 UTF-8 给出可读提示；统计写盘改用同目录
+  唯一临时文件原子替换，坏文件保留备份。
+- 崩溃文本扫描保持固定窗口（头部 + 尾部），成本不随输出大小增长。
+
+【性能与设置】
+
+- 新增可选设置 `"pch_enabled"`（默认 false）：开启后预编译 `<bits/stdc++.h>`，
+  实测单次编译 1.76s → 0.79s（约 2.2×，本机数据）；首次会多花几秒生成 PCH。
+- 产物路径 / 编译指纹按 (mtime,size) 缓存；多答案判定只分词一次。
+- 面板：100 点全量刷新加入 (test, 内容哈希) 转义缓存 + 卡片渲染缓存，实测 14.7ms → 2.8ms；
+  单卡增量刷新 3.6ms → 1.4ms。
+- 详情页 diff：大于 512KB 的输出在工作线程计算；`build_line_diff` 先用块哈希跳过相同区块，
+  再只对差异窗口建行，22 万行差异约 52ms。
+- 截断与折叠：`truncate_utf8` / `clamp_output_with_len` 每块只编码一次；`fold_outputs` 只对
+  新到块增量累加 UTF-8 字节，不再重编码已折叠输出；并行 batch 结果字节数按 UTF-8 统计。
+- `tests/check_perf.py` 扩充为 15 节逐项断言回归（PCH、面板缓存、多答案、diff、截断、
+  内存峰值、编译缓存、并行线程 join、fold_outputs）。
+- 卸载时也会清掉对拍页与手工终端页。
+
+【内部结构】
+
+- 阶段 4：test_manager.py 从 6000+ 行拆分到约 325 行，只保留命令类、__init__ 与
+  action 分发；实现移到 core/cph_panel.py（渲染/自适应/汇总条）、core/cph_run.py
+  （运行生命周期/并行/benchmark/on_stop/会话恢复）、core/cph_actions.py（编辑动作）、
+  core/cph_detail.py（详情页）、core/cph_model.py（Test / Tester）、
+  core/cph_render.py、core/cph_compile.py、core/cph_answers.py、
+  core/cph_view_tester.py。纯代码移动，现有 1310 项回归全部通过。
+- 阶段 4 收尾：所有函数拆分到 150 行以内（make_opd、_run_one、run_case、_run_stress_loop、
+  summary_data、build_handler 等提取为辅助函数）；跨线程共享的字典 / 集合改用
+  core/cph_locks.py 的 LockedDict / LockedSet；视图生命周期统一到 core/cph_views.py 的
+  VIEW_KINDS 注册表（run/detail/edit/stress/term，兼容旧版名称后缀）；
+  hidden_startupinfo 统一为 core/cph_proc.py 一份实现，视图标记/常量不再重复。
+
+回归测试：1310 项，0 失败；`tests/check_perf.py` 全部性能断言通过。
 
 ---
 

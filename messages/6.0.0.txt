@@ -1,0 +1,80 @@
+Algorithm Competition Assistant 6.0.0
+======================================
+
+A rebuilt panel, one judging kernel for every path, and the defects that
+were hiding behind them.
+
+Interface
+---------
+
+* The panel is redesigned and ships with three themes, selected with the new
+  `panel_theme` setting:
+  - `modern` (the default) stays quiet: nothing is shaded while every test
+    passes, only a failing row turns red, time and memory turn colored as
+    they approach the limit, and a WA card prints the first line that
+    differs (`L1: 10 != 11`).
+  - `rail` puts the verdict color only into a 4px bar on the left of every
+    row, so one column of bars reads from top to bottom.
+  - `classic` is the original look, kept byte for byte, for anyone who
+    prefers it.
+  The three themes have the same features and differ only in appearance. Run
+  the problem again to see the change.
+* A diff is visible again. The coloring used the `region.greenish` and
+  `region.redish` scopes, and a color scheme that defines neither showed no
+  difference at all. The `markup.inserted` and `markup.deleted` scopes, which
+  every color scheme has, are used as well.
+* The "jump to the crash line" chip on a runtime error works again.
+
+Judging
+-------
+
+* One judging kernel (`core/cph_judge.py`) now serves the serial, parallel,
+  interactive, stress and benchmark paths, so the same input gets the same
+  verdict everywhere.
+* A test point with no input no longer leaves the panel running forever: the
+  watchdog starts with the process, and a program blocked on `cin` is killed
+  and judged TLE.
+* The exit codes 137, 124 and 142 are no longer treated as MLE or TLE on
+  their own; only a measured overrun counts.
+* Interactive problems: a Windows crash exit code is a runtime error, the
+  solution's output respects `max_output_bytes`, and an exceeded memory limit
+  is MLE before the answer is compared.
+* Stress testing samples the peak memory and reports an exceeded limit
+  instead of quietly accepting the output.
+* Re-judging after you edit the expected answer keeps the stored exit code,
+  runtime, memory and truncation flag instead of forcing a fresh AC.
+
+Processes and files
+-------------------
+
+* On Windows the child process runs with the error mode that suppresses the
+  WER dialog, so a crashing program is a runtime error in about 0.3 seconds
+  instead of a timeout after about 5.
+* Every path that ends a process checks first whether it has already exited,
+  so a reused PID is never killed by mistake.
+* Test data, statistics and settings load with a UTF-8 BOM, a non-UTF-8 file
+  gets a readable message, and the statistics file is replaced atomically.
+
+Performance and settings
+------------------------
+
+* New setting `"pch_enabled"` (off by default): with it on, `<bits/stdc++.h>`
+  is precompiled once and a single compile takes about half the time.
+* Panel refresh: the escaped HTML and the rendered cards are cached by
+  content hash. Refreshing 100 test points went from 14.7ms to 2.8ms, one
+  card from 3.6ms to 1.4ms.
+* The detail diff of an output over 512KB is computed in a worker thread, and
+  `build_line_diff` skips identical blocks before building lines: 220k lines
+  with a single change takes about 52ms.
+* Truncation and folding encode each block once and count only the newly
+  arrived bytes.
+
+Inside
+------
+
+* `test_manager.py` went from more than 6000 lines to about 325. The
+  implementation moved into `core/` (panel, run, actions, detail, model,
+  render, compile, answers, judge, locks, proc, views), and every function is
+  now under 150 lines.
+
+Regression tests: 1310 checks, 0 failures.

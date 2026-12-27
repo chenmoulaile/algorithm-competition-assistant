@@ -1,183 +1,114 @@
-html {
-	--action-color: color(var(--bluish) alpha(0.3));
-	padding: 0px;
-}
+/* Algorithm Competition Assistant - panel styles (new theme).
+ *
+ * panel_theme = "classic" uses Highlight/classic/ instead (the original
+ * look, untouched); this file is the new theme.
+ *
+ * Two hard rules learned the hard way:
+ *
+ * 1. NO text-decoration anywhere. Every rule that carried one was dropped
+ *    by minihtml - silently - and the chips fell back to default link
+ *    styling (blue, underlined, view font). That is what the first build
+ *    looked like.
+ * 2. NO font-size / font-family. The panel inherits the user's Sublime font
+ *    like the rest of the editor; hardcoding 11px / monospace made the cards
+ *    a different typeface from the buffer they sit in.
+ *
+ * Everything newer than the original stylesheet's proven constructs lives in
+ * its own block section (the separator is the literal marker used by
+ * Highlight/test_interface.py - never write it inside a comment, it would
+ * split the sheet in the middle of this paragraph): minihtml drops a WHOLE
+ * stylesheet when it meets something it cannot parse, and one <style> per
+ * block keeps that damage contained.
+ */
 
-a {
-	line-height: none;
-}
+/*@block*/
+.panel { padding: 2px 0px; margin: 0px; }
 
-.panel {
-	background-color: color(var(--foreground) alpha(0.25));	
-	padding: 0px;
-	margin: 0px;
-}
+.test { color: color(var(--foreground)); background-color: color(var(--foreground) alpha(0.10)); padding: 4px 8px; margin-right: 4px; }
 
-.test {
-	color: color(var(--foreground));	
-	text-decoration: none;
-	background-color: color(var(--foreground) alpha(0.3));
-	padding: 1px;
-}
+.config { background-color: transparent; padding: 0px; margin: 0px; }
 
-.test-accept {
-	background-color: color(var(--greenish) alpha(0.2));
-}
+.config-run, .config-action, .config-detail, .config-next { color: color(var(--foreground)); background-color: color(var(--foreground) alpha(0.18)); padding: 4px 8px; margin-right: 4px; }
 
-.test-decline {
-	background-color: color(var(--redish) alpha(0.3));
-}
+.config-stop, .config-jump { color: color(var(--foreground)); background-color: color(var(--redish) alpha(0.30)); padding: 4px 8px; margin-right: 4px; }
 
-.sep {
-	text-decoration: none;
-}
+.test-accept { background-color: color(var(--greenish) alpha(0.20)); }
 
-.config {
-	color: color(var(--foreground));	
-	text-decoration: none;
-	background-color: color(var(--foreground) alpha(0.3));
-	padding: 1px;
-}
+.test-decline { background-color: color(var(--redish) alpha(0.30)); }
 
+.runtime-info { color: color(var(--foreground)); font-style: normal; padding: 4px 6px; }
 
-.config-run {
-	background-color: var(--action-color);
-}
+.memory-info { color: color(var(--foreground) alpha(0.62)); font-style: normal; padding: 4px 6px; }
 
-.config-action {
-	background-color: var(--action-color);
-}
+.verdict-badge { padding: 2px 6px; margin-right: 6px; font-weight: bold; }
 
-.config-stop {
-	background-color: color(var(--redish) alpha(0.3));
-}
+.verdict-AC { background-color: color(var(--greenish) alpha(0.40)); color: var(--greenish); }
+.verdict-WA, .verdict-RE, .verdict-RF, .verdict-SE, .verdict-RJ { background-color: color(var(--redish) alpha(0.40)); color: var(--redish); }
+.verdict-TLE, .verdict-MLE, .verdict-OLE, .verdict-CE, .verdict-PC, .verdict-PE { background-color: color(var(--yellowish) alpha(0.40)); color: var(--yellowish); }
+.verdict-WT, .verdict-CP, .verdict-CPD, .verdict-JG, .verdict-JGD, .verdict-CMP { background-color: color(var(--bluish) alpha(0.30)); color: var(--bluish); }
+.verdict-UKE, .verdict-SK { background-color: color(var(--foreground) alpha(0.20)); color: color(var(--foreground) alpha(0.80)); }
 
-.config-next {
-	padding: 1px;
-	color: color(var(--foreground));
-	text-decoration: none;
-	background-color: color(var(--foreground) alpha(0.5));
-}
+.test-compiling { background-color: color(var(--bluish) alpha(0.30)); padding: 4px 8px; }
+.test-compiling-error { background-color: color(var(--redish) alpha(0.30)); }
+.test-compiling-warning { background-color: color(var(--yellowish) alpha(0.30)); }
 
-.config-detail {
-	background-color: color(var(--purplish) alpha(0.3));
-}
+.summary { padding: 6px 0px; }
+.summary-pass { color: var(--greenish); font-weight: bold; }
+.summary-fail { color: var(--redish); font-weight: bold; }
+.summary-rest { color: color(var(--foreground) alpha(0.62)); }
+.summary-link { color: var(--bluish); }
 
-/* RE location chip on the run card: red tint to read as "crash here",
-   click to jump straight to the source line the gdb replay found. */
-.config-jump {
-	background-color: color(var(--redish) alpha(0.3));
-}
+.compile-error-label { color: var(--redish); font-weight: bold; }
 
-.test-compiling {
-	background-color: color(var(--bluish) alpha(0.3));
-	/* compile chip: restore the inner side padding the original template's
-	   whitespace used to give. The compile template cannot carry a trailing
-	   space ({cmd} must stay glued to </a>), so - like the verdict badges -
-	   the side padding lives here on the inline anchor instead. */
-	padding: 1px 5px;
-}
+.testcase-panel { background-color: color(var(--foreground) alpha(0.15)); padding: 4px 6px; }
+.testcase-header { margin-bottom: 2px; }
+.testcase-section, .testcase-section-stderr { margin-top: 3px; }
+.testcase-section-title { color: color(var(--foreground) alpha(0.70)); font-weight: bold; }
+.testcase-io { white-space: pre-wrap; background-color: color(var(--background) alpha(0.40)); padding: 2px 4px; }
+.testcase-note { color: color(var(--foreground) alpha(0.62)); margin-top: 6px; padding: 4px 0px; }
 
-/* Compile outcome, not the compile command: a chip that only ever said
-   "Compiling..." left a failed build looking identical to a running one. */
-.test-compiling-error {
-	background-color: color(var(--redish) alpha(0.3));
-}
+.edit-hint { color: color(var(--foreground) alpha(0.60)); padding: 4px 6px; }
 
-.test-compiling-warning {
-	background-color: color(var(--yellowish) alpha(0.3));
-}
-
-.verdict-badge {
-	/* plain inline element: the background hugs the text exactly, so the
-	   verdict text is always centered inside the colored background */
-	padding: 0px 3px;
-	margin-right: 3px;
-	font-size: 10px;
-	font-weight: bold;
-	font-family: monospace;
-}
-
-.verdict-AC { background-color: color(var(--greenish) alpha(0.4)); color: var(--greenish); }
-.verdict-WA { background-color: color(var(--redish) alpha(0.4)); color: var(--redish); }
-.verdict-TLE { background-color: color(var(--yellowish) alpha(0.4)); color: var(--yellowish); }
-.verdict-MLE { background-color: color(var(--purplish) alpha(0.3)); color: var(--purplish); }
-.verdict-OLE { background-color: color(var(--purplish) alpha(0.3)); color: var(--purplish); }
-.verdict-RE { background-color: color(var(--bluish) alpha(0.3)); color: var(--bluish); }
-.verdict-PE { background-color: color(var(--pinkish) alpha(0.3)); color: var(--pinkish); }
-.verdict-CE { background-color: color(var(--yellowish) alpha(0.5)); color: var(--yellowish); }
-.verdict-UKE { background-color: color(var(--foreground) alpha(0.2)); color: var(--foreground); }
-.verdict-SK { background-color: color(var(--foreground) alpha(0.2)); color: color(var(--foreground) alpha(0.8)); }
-.verdict-WT { background-color: color(var(--bluish) alpha(0.25)); color: var(--bluish); }
-.verdict-CP { background-color: color(var(--bluish) alpha(0.25)); color: var(--bluish); }
-.verdict-JG { background-color: color(var(--purplish) alpha(0.25)); color: var(--purplish); }
-/* Verdicts the judge does not emit today but a restored session can carry:
-   without these rules their badge fell back to the neutral base style. */
-.verdict-PC { background-color: color(var(--yellowish) alpha(0.4)); color: var(--yellowish); }
-.verdict-RF { background-color: color(var(--redish) alpha(0.4)); color: var(--redish); }
-.verdict-SE { background-color: color(var(--redish) alpha(0.4)); color: var(--redish); }
-.verdict-RJ { background-color: color(var(--redish) alpha(0.4)); color: var(--redish); }
-.verdict-CPD, .verdict-JGD, .verdict-CMP { background-color: color(var(--bluish) alpha(0.25)); color: var(--bluish); }
-
-.runtime-info {
-	color: color(var(--foreground));
-	font-family: monospace;
-}
-
-.memory-info {
-	/* dimmed like secondary text: a pink value on every row read as noise */
-	color: color(var(--foreground) alpha(0.75));
-	font-family: monospace;
-}
-
-.testcase-panel {
-	background-color: color(var(--foreground) alpha(0.15));
-	padding: 4px 6px;
-}
-
-.testcase-header {
-	margin-bottom: 2px;
-}
-
-.testcase-section, .testcase-section-stderr {
-	margin-top: 3px;
-}
-
-.testcase-section-title {
-	color: color(var(--foreground) alpha(0.7));
-	font-weight: bold;
-}
-
-.testcase-io {
-	white-space: pre-wrap;
-	word-break: break-all;
-	font-family: monospace;
-	background-color: color(var(--background) alpha(0.4));
-	padding: 2px 4px;
-}
-
-.edit-hint {
-	color: color(var(--foreground) alpha(0.6));
-	padding: 1px 2px;
-}
-
-/* Clickable compiler diagnostics / runtime-error location (cph_jump). */
-.diag-list {
-	margin-top: 2px;
-}
-
-.diag {
-	color: color(var(--bluish));
-	text-decoration: underline;
-	font-family: monospace;
-}
-
+.diag-list { margin-top: 2px; }
+.diag { color: var(--bluish); }
 .diag-error, .diag-fatal-error { color: var(--redish); }
 .diag-warning { color: var(--yellowish); }
-.diag-note { color: color(var(--foreground) alpha(0.7)); }
+.diag-note { color: color(var(--foreground) alpha(0.70)); }
+.diag-msg { color: color(var(--foreground) alpha(0.75)); padding-left: 6px; }
 
-.diag-msg {
-	color: color(var(--foreground) alpha(0.75));
-	padding-left: 6px;
-}
+.test-accept-chip { background-color: color(var(--greenish) alpha(0.30)); }
+.test-decline-chip { background-color: color(var(--redish) alpha(0.30)); }
 
+/*@block*/
+/* Rounded corners and a real hit area. Both are used by Sublime's own
+ * Default package (symbol.py, show_scope_name.py) and by LSP. */
+.test, .config-run, .config-action, .config-detail, .config-next, .config-stop, .config-jump, .verdict-badge, .runtime-info, .memory-info { display: inline-block; border-radius: 3px; }
+
+/*@block*/
+/* Light schemes: the same alpha that reads as a soft tint on a dark
+ * background reads as a grey smudge on a white one. The class is the one
+ * minihtml puts on <html> itself. */
+html.light .test { background-color: color(var(--foreground) alpha(0.07)); }
+html.light .config-run, html.light .config-action, html.light .config-detail, html.light .config-next { background-color: color(var(--foreground) alpha(0.13)); }
+
+/*@block*/
+/* Badge text pushed to a contrast-safe version of its own hue. Isolated: if
+ * min-contrast() ever fails to parse, the badges keep the plain colours from
+ * block 1 instead of losing the whole theme. */
+.verdict-AC { color: color(var(--greenish) min-contrast(var(--background) 3.0)); }
+.verdict-WA, .verdict-RE, .verdict-RF, .verdict-SE, .verdict-RJ { color: color(var(--redish) min-contrast(var(--background) 3.0)); }
+.verdict-TLE, .verdict-MLE, .verdict-OLE, .verdict-CE, .verdict-PC, .verdict-PE { color: color(var(--yellowish) min-contrast(var(--background) 3.0)); }
+.verdict-WT, .verdict-CP, .verdict-CPD, .verdict-JG, .verdict-JGD, .verdict-CMP { color: color(var(--bluish) min-contrast(var(--background) 3.0)); }
+
+/*@block*/
+/* A separator above a truncation notice. Isolated: border shorthand with a
+ * color() value is the one construct here the original stylesheet never
+ * used. */
+.testcase-note { border-top: 1px solid color(var(--foreground) alpha(0.18)); }
+
+/*@block*/
+/* Underline removal, on its own so it cannot cost anything else. It is an
+ * element selector because the link styling minihtml applies to <a href>
+ * outranks a single class. If this block is dropped the chips keep their
+ * colours and padding and only stay underlined. */
+a { text-decoration: none; }

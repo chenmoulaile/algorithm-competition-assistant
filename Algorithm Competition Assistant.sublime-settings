@@ -8,6 +8,15 @@
 	// 界面语言: "zh" 中文 / "en" 英文（也可用命令面板的 Toggle language 切换）
 	"language": "zh",
 
+	// 面板主题 (panel_theme):
+	//   "modern"  — 安静主题 (默认): 全过时无底色, 只有失败行整行变红;
+	//               耗时/内存接近时限变色, WA 卡片直接显示第一处差异行
+	//   "rail"    — 竖轨主题: 颜色只出现在每行左侧一条 4px 竖轨上, 其余全部安静;
+	//               一整列竖轨从上到下排下来, 判定一眼扫完, 通过时是一排细绿轨
+	//   "classic" — 原主题: 原版外观与配色, 与旧版完全一致
+	// 改完重新 Run 一次即可看到效果; 三个主题共用同一套功能, 只差外观。
+	"panel_theme": "modern",
+
 	// [Message] 区块（判决附言：RE 位置、输出截断提示等）的语言:
 	//   "auto" — 跟随上面的 language（默认）
 	//   "zh"   — 界面是英文时，附言仍单独用中文显示；其余界面不受影响。
@@ -29,6 +38,9 @@
 	"build_profile": "Release",
 	// auto / gcc / clang
 	"compiler_preference": "auto",
+	// 预编译头（仅 C++，默认关闭）。开启后第一次编译会先花几秒预编译
+	// <bits/stdc++.h>，之后每次 Run 的编译时间约降到一半以下。
+	"pch_enabled": false,
 	"run_settings": [
 		{
 			"name": "C++",

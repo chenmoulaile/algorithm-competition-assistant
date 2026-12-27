@@ -9,6 +9,13 @@
 """
 
 import os
+import threading
+
+# P2 5.3: these registries are read/written from the run-panel thread, the
+# pump threads, the parallel pool workers and plugin_unloaded. Without a
+# lock a prune during register could drop a live entry, or iteration could
+# race with a mutation ("dictionary changed size during iteration").
+_lock = threading.RLock()
 
 state = {
 	# 对拍输出页注册表：view id -> {'user_file': 被测源文件}
@@ -103,13 +110,14 @@ def register_live(key, is_alive, kill, exe_path=None):
 	OS-level "file in use" error on the next build.
 	"""
 	try:
-		_live[key] = (is_alive, kill)
-		if exe_path:
-			_live_exe[key] = os.path.normcase(os.path.abspath(exe_path))
-		else:
-			_live_exe.pop(key, None)
-		if len(_live) > _LIVE_CAP:
-			prune_live()
+		with _lock:
+			_live[key] = (is_alive, kill)
+			if exe_path:
+				_live_exe[key] = os.path.normcase(os.path.abspath(exe_path))
+			else:
+				_live_exe.pop(key, None)
+			if len(_live) > _LIVE_CAP:
+				prune_live()
 	except Exception as e:
 		print('[Algorithm Competition Assistant] could not track a child process: %s' % e)
 
@@ -128,12 +136,17 @@ def kill_live_for_exe(exe_path):
 	except Exception:
 		return 0
 	killed = 0
-	for key in list(_live_exe.keys()):
+	with _lock:
+		candidates = [k for k in list(_live_exe.keys())
+		              if _live_exe.get(k) == wanted]
+	for key in candidates:
 		if _live_exe.get(key) != wanted:
 			continue
-		entry = _live.get(key)
+		with _lock:
+			entry = _live.get(key)
 		if entry is None:
-			_live_exe.pop(key, None)
+			with _lock:
+				_live_exe.pop(key, None)
 			continue
 		is_alive, killer = entry
 		try:
@@ -154,28 +167,32 @@ def kill_live_for_exe(exe_path):
 					'holding %s: %s' % (exe_path, e))
 				continue
 		# Dead, or killed: the binary is free now.
-		_live.pop(key, None)
-		_live_exe.pop(key, None)
+		with _lock:
+			_live.pop(key, None)
+			_live_exe.pop(key, None)
 	return killed
 
 
 def unregister_live(key):
-	_live.pop(key, None)
-	_live_exe.pop(key, None)
+	with _lock:
+		_live.pop(key, None)
+		_live_exe.pop(key, None)
 
 
 def prune_live():
 	"""Forget registrations whose process is already gone."""
-	for key in list(_live.keys()):
-		try:
-			if not _live[key][0]():
+	with _lock:
+		for key in list(_live.keys()):
+			try:
+				if not _live[key][0]():
+					unregister_live(key)
+			except Exception:
 				unregister_live(key)
-		except Exception:
-			unregister_live(key)
 
 
 def live_count():
-	return len(_live)
+	with _lock:
+		return len(_live)
 
 
 def kill_all_live():
@@ -187,10 +204,13 @@ def kill_all_live():
 	killed = 0
 	pruned = 0
 	errors = 0
-	for key in sorted(_live.keys(), key=str):
-		is_alive, kill = _live.get(key, (None, None))
-		_live.pop(key, None)
-		_live_exe.pop(key, None)
+	with _lock:
+		items = [(key, _live.get(key, (None, None)))
+		         for key in sorted(_live.keys(), key=str)]
+		for key, _ in items:
+			_live.pop(key, None)
+			_live_exe.pop(key, None)
+	for key, (is_alive, kill) in items:
 		try:
 			if not is_alive():
 				pruned += 1

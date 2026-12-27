@@ -464,6 +464,21 @@ problem reads/writes files`，两个文件名会按源码名预填（`add.cpp` �
 
 其余设置项的注释都在 `Algorithm Competition Assistant.sublime-settings` 里。
 
+### 面板主题
+
+`panel_theme` 选面板长什么样。三个主题功能完全一样，只差外观：
+
+| 主题 | 特点 |
+| --- | --- |
+| `modern`（默认） | 安静：全部通过时没有底色，只有失败行整行变红；耗时/内存接近时限才变色；WA 卡片直接写出第一处差异 |
+| `rail` | 竖轨：颜色只出现在每行左侧一条 4px 竖轨上，一列竖轨从上排到下，判定一眼扫完 |
+| `classic` | 原版外观，与 5.1.0 完全一致 |
+
+改完重新 Run 一次即可看到效果。
+
+`pch_enabled`（默认关闭）是另一个新设置：开启后第一次编译会先花几秒预编译
+`<bits/stdc++.h>`，之后每次编译的编译时间约降到一半以下。
+
 ## 界面语言
 
 默认中文，`"language": "zh"`。切英文的入口：`View → Algorithm Competition Assistant →

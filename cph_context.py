@@ -25,6 +25,7 @@ import sublime_plugin
 
 from .core.cph_settings import get_settings
 from .core.cph_state import is_listener_running, is_stress_view
+from .core.cph_views import TERM_FLAG
 
 
 def _is_run_view(view):
@@ -91,7 +92,7 @@ class CphContextListener(sublime_plugin.EventListener):
 			value = is_stress_view(view.id())
 		elif key == 'cph_terminal_view':
 			# 当前视图是手动交互终端：enter/ctrl+d/ctrl+x 只在这里接管。
-			value = bool(view.settings().get('cph_interactive_terminal'))
+			value = bool(view.settings().get(TERM_FLAG))
 		elif key == 'cph_listener_running':
 			value = is_listener_running()
 		else:

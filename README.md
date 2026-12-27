@@ -367,6 +367,23 @@ starts; the port is read at the same moment.
 
 The remaining keys are documented in `Algorithm Competition Assistant.sublime-settings`.
 
+### Panel themes
+
+`panel_theme` decides how the panel looks. The three themes have exactly the same
+features and differ only in appearance:
+
+| Theme | What it looks like |
+| --- | --- |
+| `modern` (default) | quiet: nothing is shaded while everything passes, only a failing row turns red; time and memory turn colored as they approach the limit; a WA card prints the first line that differs |
+| `rail` | the verdict color appears only as a 4px bar on the left of every row, so one column of bars reads from top to bottom |
+| `classic` | the original look, byte for byte what 5.1.0 shipped |
+
+Run the problem again to see the change.
+
+`pch_enabled` (off by default) is the other new setting: the first compile prebuilds
+`<bits/stdc++.h>`, which takes a few seconds once, and every later compile takes about
+half the time.
+
 ## Interface language
 
 Chinese is the default (`"language": "zh"`). To switch to English, use

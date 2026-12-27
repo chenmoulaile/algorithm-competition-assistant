@@ -1,5 +1,5 @@
 html {
-	--action-color: color(var(--bluish) alpha(1));
+	--action-color: color(var(--bluish) alpha(0.3));
 	padding: 0px;
 }
 
@@ -39,6 +39,7 @@ a {
 	padding: 1px;
 }
 
+
 .config-run {
 	background-color: var(--action-color);
 }
@@ -53,7 +54,7 @@ a {
 
 .config-next {
 	padding: 1px;
-	color: color(var(--foreground));	
+	color: color(var(--foreground));
 	text-decoration: none;
 	background-color: color(var(--foreground) alpha(0.5));
 }
@@ -62,17 +63,23 @@ a {
 	background-color: color(var(--purplish) alpha(0.3));
 }
 
+/* RE location chip on the run card: red tint to read as "crash here",
+   click to jump straight to the source line the gdb replay found. */
 .config-jump {
 	background-color: color(var(--redish) alpha(0.3));
 }
 
 .test-compiling {
 	background-color: color(var(--bluish) alpha(0.3));
-	/* Same inner side padding as the default theme: without it the chip text
-	   sat flush against its own coloured background on this theme. */
+	/* compile chip: restore the inner side padding the original template's
+	   whitespace used to give. The compile template cannot carry a trailing
+	   space ({cmd} must stay glued to </a>), so - like the verdict badges -
+	   the side padding lives here on the inline anchor instead. */
 	padding: 1px 5px;
 }
 
+/* Compile outcome, not the compile command: a chip that only ever said
+   "Compiling..." left a failed build looking identical to a running one. */
 .test-compiling-error {
 	background-color: color(var(--redish) alpha(0.3));
 }
@@ -148,6 +155,7 @@ a {
 	background-color: color(var(--background) alpha(0.4));
 	padding: 2px 4px;
 }
+
 .edit-hint {
 	color: color(var(--foreground) alpha(0.6));
 	padding: 1px 2px;
@@ -157,15 +165,19 @@ a {
 .diag-list {
 	margin-top: 2px;
 }
+
 .diag {
 	color: color(var(--bluish));
 	text-decoration: underline;
 	font-family: monospace;
 }
+
 .diag-error, .diag-fatal-error { color: var(--redish); }
 .diag-warning { color: var(--yellowish); }
 .diag-note { color: color(var(--foreground) alpha(0.7)); }
+
 .diag-msg {
 	color: color(var(--foreground) alpha(0.75));
 	padding-left: 6px;
 }
+

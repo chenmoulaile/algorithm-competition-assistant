@@ -24,6 +24,23 @@ DETAIL_SOURCE = 'cph_detail_source'
 EDIT_FLAG = 'cph_edit_view'
 EDIT_SOURCE = 'cph_edit_source'
 
+#: One registry of every scratch view kind this plugin creates: (kind, setting
+#: key). A truthy value in the setting marks the view as ours; plugin_views()
+#: and cleanup_on_exit() walk this tuple instead of listing kinds ad hoc.
+STRESS_FLAG = 'cph_stress_source'
+TERM_FLAG = 'cph_interactive_terminal'
+
+VIEW_KINDS = (
+    ('run', RUN_FLAG),
+    ('detail', DETAIL_SOURCE),
+    ('edit', EDIT_FLAG),
+    ('stress', STRESS_FLAG),
+    ('term', TERM_FLAG),
+)
+
+#: Name suffixes left on views created by older builds that had no tags.
+LEGACY_VIEW_SUFFIXES = (' -run', ' -stress', ' -term')
+
 
 def _norm(path):
     try:
@@ -160,6 +177,30 @@ def views_owned_by(window, source_file, source_view_id=None):
     return owned
 
 
+def view_kind(view):
+    """Registered kind of `view` (run/detail/edit/stress/term), or None."""
+    try:
+        settings = view.settings()
+        for kind, flag in VIEW_KINDS:
+            if settings.get(flag):
+                return kind
+    except Exception:
+        pass
+    return None
+
+
+def tag_plugin_view(view, kind, value=True):
+    """Mark `view` as one of ours in the registry (its kind's setting key)."""
+    for name, flag in VIEW_KINDS:
+        if name == kind:
+            try:
+                view.settings().set(flag, value)
+                return True
+            except Exception:
+                return False
+    return False
+
+
 def plugin_views(window):
     """Every scratch view this plugin owns in `window`, of any kind."""
     out = []
@@ -171,10 +212,13 @@ def plugin_views(window):
         return out
     for view in views:
         try:
-            s = view.settings()
-            if (s.get(RUN_FLAG) or s.get(DETAIL_SOURCE) or s.get(EDIT_FLAG)
-                    or (view.name() or '').endswith(' -run')):
-                out.append(view)
+            if view_kind(view) is None:
+                named = view.name() or ''
+                # Legacy views from older sessions only carry a name suffix.
+                if not any(named.endswith(sfx)
+                           for sfx in LEGACY_VIEW_SUFFIXES):
+                    continue
+            out.append(view)
         except Exception:
             continue
     return out

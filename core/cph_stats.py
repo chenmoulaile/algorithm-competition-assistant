@@ -88,22 +88,42 @@ _cache_lock = threading.Lock()
 _FLUSH_DELAY_SECONDS = 1.0
 
 
+def _corrupt_backup(path):
+	"""Keep a copy of a store that failed to parse.
+
+	Returning {} silently left the user's only copy of a corrupted file open to
+	being overwritten by the next save. Rename it to a sidecar instead so the
+	data can still be recovered by hand.
+	"""
+	stamp = time.strftime('%Y%m%d-%H%M%S')
+	backup = '%s.corrupt-%s.bak' % (path, stamp)
+	n = 1
+	while os.path.exists(backup):
+		n += 1
+		backup = '%s.corrupt-%s-%d.bak' % (path, stamp, n)
+	try:
+		if os.path.exists(path):
+			os.replace(path, backup)
+		return backup
+	except Exception:
+		return ''
+
+
 def _read_disk():
 	"""原始读盘（无锁、不碰缓存）。文件缺失/损坏返回空账本。"""
+	path = stats_path()
 	try:
-		f = open(stats_path(), 'r', encoding='utf-8')
+		with open(path, 'r', encoding='utf-8') as f:
+			raw = f.read()
 	except Exception:
 		return {}
 	try:
-		data = json.load(f)
+		data = json.loads(raw)
 	except Exception:
+		_corrupt_backup(path)
 		return {}
-	finally:
-		try:
-			f.close()
-		except Exception:
-			pass
 	if not isinstance(data, dict):
+		_corrupt_backup(path)
 		return {}
 	return data
 
@@ -226,7 +246,7 @@ def save(data):
 	"""
 	global _last_save_error
 	path = stats_path()
-	tmp = path + '.tmp'
+	tmp = None
 
 	try:
 		parent = os.path.dirname(path)
@@ -236,14 +256,18 @@ def save(data):
 		pass
 
 	try:
-		f = open(tmp, 'w', encoding='utf-8')
-		try:
+		# A unique temp file in the same directory: a fixed `.tmp` name let
+		# two concurrent saves write the same file and replace the store with a
+		# torn document. mkstemp(3) picks a fresh name and fails loudly instead.
+		fd, tmp = tempfile.mkstemp(prefix='.cph-stats-', suffix='.tmp',
+									 dir=os.path.dirname(path) or '.')
+		with os.fdopen(fd, 'w', encoding='utf-8') as f:
 			# compact：这个文件从不手编（报表全部走 API），indent=2 只让
 			# 5000 条 history 的体积翻倍、写盘时间翻倍。
 			json.dump(data, f, ensure_ascii=False)
-		finally:
+			f.flush()
 			try:
-				f.close()
+				os.fsync(f.fileno())
 			except Exception:
 				pass
 		os.replace(tmp, path)
@@ -252,7 +276,7 @@ def save(data):
 	except Exception as e:
 		_last_save_error = '%s: %s' % (path, e)
 		try:
-			if os.path.exists(tmp):
+			if tmp is not None and os.path.exists(tmp):
 				os.remove(tmp)
 		except Exception:
 			pass
@@ -486,33 +510,8 @@ def record_stress(file, rounds, now=None):
 	return rec
 
 
-def summary_data(days=7, now=None):
-	"""Return the practice report as data instead of prose.
-
-	``summary()`` prints English lines because this module is deliberately
-	dependency-free (pure stdlib, also loadable from a plain script). The UI
-	wants the same numbers in the active language, so the aggregation lives
-	here once and the rendering happens in two thin layers: ``summary()`` for
-	the default English text and ``render_summary()`` for the caller that has
-	``cph_i18n`` available. Both consume this one function, so they can never
-	drift apart.
-
-	Never raises.
-	"""
-	try:
-		days = int(days)
-	except Exception:
-		days = 7
-	if days < 0:
-		days = 0
-	now_ts = _to_epoch(now)
-	cutoff = now_ts - days * 86400
-
-	data = load()
-	history = data.get('history')
-	if not isinstance(history, list):
-		history = []
-
+def _index_history(history):
+	"""Parse history rows into (epoch, event) pairs, skipping malformed rows."""
 	parsed = []
 	for e in history:
 		if not isinstance(e, dict):
@@ -521,24 +520,19 @@ def summary_data(days=7, now=None):
 		if t is None:
 			continue
 		parsed.append((t, e))
+	return parsed
 
-	window = [(t, e) for (t, e) in parsed if t >= cutoff]
 
-	touched = []
-	seen = set()
-	for t, e in window:
-		k = e.get('key')
-		if k not in seen:
-			seen.add(k)
-			touched.append(k)
+def _collect_first_ac(parsed, problems):
+	"""First all-AC time per key: problems ledger first, history as fallback.
 
-	# 首次 AC：优先读 problems 里的 first_ac（真正的账本，见 _HISTORY_LIMIT 的
-	# 注释），history 只作兜底。history 会被截断，最老的那条 AC 可能已经不在
-	# 里面了，而"一旦解决过就永远是已解决"不能因此退回。
+	首次 AC：优先读 problems 里的 first_ac（真正的账本，见 _HISTORY_LIMIT 的
+	注释），history 只作兜底。history 会被截断，最老的那条 AC 可能已经不在
+	里面了，而"一旦解决过就永远是已解决"不能因此退回。
+	"""
 	first_ac = {}
-	probs = data.get('problems')
-	if isinstance(probs, dict):
-		for k, rec in probs.items():
+	if isinstance(problems, dict):
+		for k, rec in problems.items():
 			if not isinstance(rec, dict):
 				continue
 			t = _iso_to_epoch(rec.get('first_ac'))
@@ -549,13 +543,11 @@ def summary_data(days=7, now=None):
 		if e.get('all_ac'):
 			if k not in first_ac or t < first_ac[k]:
 				first_ac[k] = t
+	return first_ac
 
-	solved = 0
-	for k in touched:
-		if k in first_ac:
-			solved += 1
 
-	# 每日表格
+def _per_day_rows(window, first_ac):
+	"""Per-day run/solve rows for the practice report."""
 	day_runs = {}
 	day_order = []
 	for t, e in window:
@@ -568,7 +560,6 @@ def summary_data(days=7, now=None):
 	for k in first_ac:
 		d = time.strftime('%Y-%m-%d', time.localtime(first_ac[k]))
 		day_solved[d] = day_solved.get(d, 0) + 1
-
 	per_day = []
 	for d in sorted(day_order):
 		per_day.append({
@@ -576,27 +567,38 @@ def summary_data(days=7, now=None):
 			'runs': day_runs[d],
 			'solved': day_solved.get(d, 0),
 		})
+	return per_day
 
-	# 最近一次运行 + 尝试次数
+
+def _last_run_by_key(parsed):
+	"""Most recent history event per key."""
 	last_by_key = {}
 	for t, e in parsed:
 		k = e.get('key')
 		if k not in last_by_key or t >= last_by_key[k][0]:
 			last_by_key[k] = (t, e)
+	return last_by_key
 
-	# Attempt counts come from the permanent per-problem ledger first. The
-	# history log is capped at _HISTORY_LIMIT and only describes "recently",
-	# so counting its rows understated a hard problem as soon as its older
-	# attempts scrolled out - and the report then contradicted the very ledger
-	# record_run() had just written. max() keeps the number honest for stores
-	# written before the ledger carried the field.
+
+def _problem_ledger(problems):
 	ledger = {}
-	problems = data.get('problems')
 	if isinstance(problems, dict):
 		for k, rec in problems.items():
 			if isinstance(rec, dict):
 				ledger[k] = rec
+	return ledger
 
+
+def _attempts_by_key(parsed, ledger):
+	"""Attempt counts: permanent ledger first, history as a lower bound.
+
+	Attempt counts come from the permanent per-problem ledger first. The
+	history log is capped at _HISTORY_LIMIT and only describes "recently",
+	so counting its rows understated a hard problem as soon as its older
+	attempts scrolled out - and the report then contradicted the very ledger
+	record_run() had just written. max() keeps the number honest for stores
+	written before the ledger carried the field.
+	"""
 	attempts_by_key = {}
 	for t, e in parsed:
 		k = e.get('key')
@@ -610,9 +612,11 @@ def summary_data(days=7, now=None):
 			attempts_by_key[k] = max(int(stored), attempts_by_key.get(k, 0))
 		except (TypeError, ValueError):
 			pass
+	return attempts_by_key
 
-	# Same reason: by_verdict has been recorded per problem since it was added
-	# and shown nowhere. Summing the ledger is exact, unlike sampling history.
+
+def _verdict_totals(ledger):
+	"""Verdict histogram summed from the ledger's per-problem by_verdict."""
 	verdicts = {}
 	for rec in ledger.values():
 		by_verdict = rec.get('by_verdict')
@@ -623,7 +627,11 @@ def summary_data(days=7, now=None):
 				verdicts[name] = verdicts.get(name, 0) + int(count)
 			except (TypeError, ValueError):
 				pass
+	return verdicts
 
+
+def _needs_rows(touched, last_by_key, ledger, attempts_by_key):
+	"""Unsolved problems in the window, most attempts first (top 10)."""
 	needs = []
 	for k in touched:
 		entry = last_by_key.get(k)
@@ -655,8 +663,10 @@ def summary_data(days=7, now=None):
 				'stress_rounds': stress_rounds,
 			})
 	needs.sort(key=lambda item: (-item['attempts'], item['file']))
-	needs = needs[:10]
+	return needs[:10]
 
+
+def _total_stress_rounds(problems):
 	# Stress rounds were written since the stress runner was wired to
 	# record_stress(); older stores simply have no field, which reads as 0.
 	stress_rounds = 0
@@ -667,6 +677,59 @@ def summary_data(days=7, now=None):
 					stress_rounds += int(rec.get('stress_rounds') or 0)
 				except Exception:
 					pass
+	return stress_rounds
+
+
+def summary_data(days=7, now=None):
+	"""Return the practice report as data instead of prose.
+
+	``summary()`` prints English lines because this module is deliberately
+	dependency-free (pure stdlib, also loadable from a plain script). The UI
+	wants the same numbers in the active language, so the aggregation lives
+	there once and the rendering happens in two thin layers: ``summary()`` for
+	the default English text and ``render_summary()`` for the caller that has
+	``cph_i18n`` available. Both consume this one function, so they can never
+	drift apart.
+
+	Never raises.
+	"""
+	try:
+		days = int(days)
+	except Exception:
+		days = 7
+	if days < 0:
+		days = 0
+	now_ts = _to_epoch(now)
+	cutoff = now_ts - days * 86400
+
+	data = load()
+	history = data.get('history')
+	if not isinstance(history, list):
+		history = []
+	parsed = _index_history(history)
+	window = [(t, e) for (t, e) in parsed if t >= cutoff]
+
+	touched = []
+	seen = set()
+	for t, e in window:
+		k = e.get('key')
+		if k not in seen:
+			seen.add(k)
+			touched.append(k)
+
+	first_ac = _collect_first_ac(parsed, data.get('problems'))
+	solved = 0
+	for k in touched:
+		if k in first_ac:
+			solved += 1
+
+	per_day = _per_day_rows(window, first_ac)
+	last_by_key = _last_run_by_key(parsed)
+	ledger = _problem_ledger(data.get('problems'))
+	attempts_by_key = _attempts_by_key(parsed, ledger)
+	verdicts = _verdict_totals(ledger)
+	needs = _needs_rows(touched, last_by_key, ledger, attempts_by_key)
+	stress_rounds = _total_stress_rounds(data.get('problems'))
 
 	# Span, NOT time on task. This is max(timestamp) - min(timestamp) over the
 	# runs in the window: a session from 09:00 to 12:00 with one run in it

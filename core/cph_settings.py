@@ -17,6 +17,8 @@ import ntpath
 import tempfile
 import threading
 
+from .cph_locks import LockedDict, LockedSet
+
 from .cph_i18n import t
 
 
@@ -77,6 +79,34 @@ def tests_lock():
 	return _tests_lock
 
 
+def _decode_text(raw):
+	"""Decode file bytes as UTF-8 text, stripping a UTF-8 BOM.
+
+	Windows Notepad writes a UTF-8 BOM at the start of a saved file. Leaving
+	it in made sublime.decode_value fail and the sample list silently came
+	back empty (0 tests -> placeholder -> P0-1 hang).
+	"""
+	if isinstance(raw, bytes):
+		raw = raw.decode('utf-8')
+	if raw and raw[0] == u'\ufeff':
+		return raw[1:]
+	return raw
+
+
+def read_text_file(path):
+	"""Read an UTF-8 text file with the BOM stripped."""
+	with open(path, 'r', encoding='utf-8') as f:
+		return _decode_text(f.read())
+
+
+def read_json_file(path, default=None):
+	"""sublime.decode_value on a BOM-tolerant UTF-8 read; caller handles errors."""
+	content = read_text_file(path).strip()
+	if not content:
+		return default
+	return sublime.decode_value(content)
+
+
 def get_settings():
 	return settings
 
@@ -117,7 +147,7 @@ def try_load_settings():
 # one source file, travels with its tests, and is the only place a restarted
 # Sublime can read the received limits back from (they used to live in
 # memory only, so the next manual Ctrl+Alt+B ran without them).
-_problem_limits = {}
+_problem_limits = LockedDict()
 
 
 def primary_tests_path(file, create=False):
@@ -162,7 +192,7 @@ def get_limits_file_path(file):
 # per source file, not in the settings: one contest folder has one problem per
 # subfolder and picking them once per problem is what a real session does,
 # while a single global pair would be wrong for all but the last file.
-_stress_files = {}
+_stress_files = LockedDict()
 
 
 def _stress_files_path(file, create=False):
@@ -233,7 +263,7 @@ def get_stress_files(file):
 # above: the problem that needs C++23 must not drag every other problem's
 # compile up to the expensive standard, and the one that does not must not pay
 # for a standard it never uses.
-_remembered_std = {}
+_remembered_std = LockedDict()
 
 
 def _remembered_std_path(file, create=False):
@@ -295,7 +325,7 @@ def get_remembered_std(file):
 # / .std / .stress 完全同一套做法：存在测试数据旁边，重启不丢，也不会因为给 A 题
 # 设过就把 B 题的读写名改掉。
 # --------------------------------------------------------------------------
-_problem_io = {}
+_problem_io = LockedDict()
 
 
 # --------------------------------------------------------------------------
@@ -306,7 +336,7 @@ _problem_io = {}
 # 数字已经不存在了。历史单独存 <名>__tests.hist，不进 __tests —— 那个文件已经
 # 把 stdout/stderr 正文存进去了，再塞历史会让每次加载都变慢。
 # --------------------------------------------------------------------------
-_runtime_hist = {}
+_runtime_hist = LockedDict()
 _RUNTIME_KEEP = 20
 
 
@@ -322,8 +352,7 @@ def _read_hist_file(file_name):
 	try:
 		if not os.path.exists(path):
 			return {}
-		with open(path, 'r', encoding='utf-8') as f:
-			data = sublime.decode_value(f.read().strip())
+		data = sublime.decode_value(read_text_file(path).strip())
 	except Exception:
 		return {}
 	return data if isinstance(data, dict) else {}
@@ -410,8 +439,7 @@ def _read_io_file(file_name):
 	try:
 		if not os.path.exists(path):
 			return {}
-		with open(path, 'r', encoding='utf-8') as f:
-			data = sublime.decode_value(f.read().strip())
+		data = sublime.decode_value(read_text_file(path).strip())
 	except Exception:
 		return {}
 	return data if isinstance(data, dict) else {}
@@ -529,8 +557,7 @@ def _read_limits_file(file_name):
 	try:
 		if not os.path.exists(path + '.limits'):
 			return {}
-		with open(path + '.limits', 'r', encoding='utf-8') as f:
-			data = sublime.decode_value(f.read().strip())
+		data = sublime.decode_value(read_text_file(path + '.limits').strip())
 	except Exception:
 		return {}
 	if not isinstance(data, dict):
@@ -640,7 +667,7 @@ def get_tests_paths(file):
 # "the answer I marked by hand vanished" - indistinguishable from a bug in the
 # judging code. Any caller that puts tests on disk can now name the path and the
 # reason instead of going quiet.
-_last_io_error = {}
+_last_io_error = LockedDict()
 
 
 def last_io_error(clear=False):
@@ -670,7 +697,7 @@ def _note_io_error(kind, target, reason, what='tests'):
 # disables, so one distinct failure is announced once per session and the rest
 # go to the console - where they cost nothing and stay available for a doctor
 # report. Different files and different reasons are different failures.
-_io_notified = set()
+_io_notified = LockedSet()
 
 
 def notify_io_error(fallback, kind=None, always=False):
@@ -723,8 +750,7 @@ def load_all_tests(file):
 			if not os.path.exists(p):
 				continue
 			try:
-				with open(p, 'r', encoding='utf-8') as f:
-					content = f.read().strip()
+				content = read_text_file(p).strip()
 				if not content:
 					continue
 				data = sublime.decode_value(content)
@@ -744,6 +770,9 @@ def load_all_tests(file):
 						continue
 					seen.add(key)
 					merged.append(test)
+			except UnicodeDecodeError as e:
+				_note_io_error('read', p,
+					'not valid UTF-8 (re-save the file as UTF-8): %s' % e)
 			except Exception as e:
 				_note_io_error('read', p, e)
 

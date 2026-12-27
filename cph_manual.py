@@ -18,6 +18,7 @@ import time
 from .Modules.ProcessManager import ProcessManager
 from .core.cph_i18n import t
 from .core.cph_settings import get_settings, is_run_supported_ext
+from .core.cph_views import TERM_FLAG, tag_plugin_view
 
 #: 每次从进程管道读取的字符数。read(bfsize) 会在拿到至少 1 字节后立刻返回，
 #: 所以大缓冲既保证低延迟（prompt 不带换行也能马上上屏），又避免逐字节
@@ -28,7 +29,7 @@ _READ_SIZE = 65536
 _MARKER_KEY = 'cph_term_input'
 
 #: 终端视图 settings 标记，keymap 的 context 靠它生效
-_TERMINAL_FLAG = 'cph_interactive_terminal'
+_TERMINAL_FLAG = TERM_FLAG
 #: 终端视图反向记录它属于哪个源文件
 _TERMINAL_FILE = 'cph_interactive_terminal_file'
 
@@ -325,7 +326,7 @@ class CphManualOpenCommand(sublime_plugin.WindowCommand):
 		term.set_scratch(True)
 		term.set_name('%s -term' % os.path.basename(file))
 		term.set_syntax_file('Packages/Text/Plain text.tmLanguage')
-		term.settings().set(_TERMINAL_FLAG, True)
+		tag_plugin_view(term, 'term')
 		term.settings().set(_TERMINAL_FILE, file)
 		term.settings().set('word_wrap', True)
 		_start_session(term, file)

@@ -381,9 +381,10 @@ def replay(gdb, program, log_path, stdin_bytes=None, timeout=5.0, cwd=None):
         spawn_kwargs = {}
         if os.name != 'nt':
             spawn_kwargs['start_new_session'] = True
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                cwd=cwd, startupinfo=_hidden(), **spawn_kwargs)
+        from . import cph_proc
+        proc = cph_proc.popen(cmd, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              cwd=cwd, startupinfo=_hidden(), **spawn_kwargs)
     except Exception:
         return '', ''
     # Register gdb (and the debuggee it launched) like any other child: it

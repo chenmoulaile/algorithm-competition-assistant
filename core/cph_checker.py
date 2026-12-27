@@ -24,6 +24,9 @@ import tempfile
 
 from .cph_i18n import t
 from .cph_verdict import is_crash_exit_code
+from . import cph_proc
+from .cph_locks import LockedDict
+from .cph_proc import hidden_startupinfo
 
 #: testlib exit code -> verdict name
 EXIT_CODES = {
@@ -53,11 +56,11 @@ def is_mismatch(result):
 DEFAULT_COMPILE_CMD = 'g++ -O2 -std=c++17 -I "{checker_dir}" "{checker}" -o "{checker}.exe"'
 
 #: checker path -> (mtime, exe_path) so a checker is built once per session
-_compiled = {}
+_compiled = LockedDict()
 #: checker path -> (mtime, error). A failed build is remembered for the same
 #: source mtime so a broken checker does not retry (and block the UI) on every
 #: single test; editing the source changes the mtime and clears it.
-_failed = {}
+_failed = LockedDict()
 
 #: A checker build is a compiler invocation like any other: the main compile
 #: path bounds it at 30s, so this one must not be able to hang the caller
@@ -241,8 +244,8 @@ def executable(cfg):
 			# start_new_session, not preexec_fn: this runs on a worker thread
 			# of a multi-threaded host, where preexec_fn is documented unsafe.
 			compile_kwargs['start_new_session'] = True
-		proc = subprocess.Popen(cmd, shell=True, startupinfo=startupinfo,
-								**compile_kwargs)
+		proc = cph_proc.popen(cmd, shell=True, startupinfo=startupinfo,
+							   **compile_kwargs)
 		out = proc.communicate(timeout=_COMPILE_TIMEOUT)[0]
 	except subprocess.TimeoutExpired:
 		_reap(proc)
@@ -264,28 +267,6 @@ def executable(cfg):
 	_failed.pop(key, None)
 	_compiled[key] = (mtime, exe)
 	return exe, ''
-
-
-def hidden_startupinfo():
-	"""STARTUPINFO that keeps a console window from flashing (Windows).
-
-	Returns None on every other platform, so it can be passed to Popen
-	unconditionally.
-	"""
-	windows = os.name == 'nt'
-	try:
-		import sublime
-		windows = sublime.platform() == 'windows'
-	except Exception:
-		pass
-	if not windows:
-		return None
-	try:
-		startupinfo = subprocess.STARTUPINFO()
-		startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-		return startupinfo
-	except Exception:
-		return None
 
 
 def decode_output(data):
@@ -330,6 +311,11 @@ def _reap(proc):
 	"""
 	if proc is None:
 		return
+	try:
+		if proc.poll() is not None:
+			return
+	except Exception:
+		pass
 	pid = getattr(proc, 'pid', None)
 	if os.name == 'nt':
 		if pid:
@@ -425,7 +411,7 @@ def judge(cfg, exe, input_text, output_text, expected_text, workdir=None):
 		spawn_kwargs = {}
 		if os.name != 'nt':
 			spawn_kwargs['start_new_session'] = True
-		proc = subprocess.Popen(
+		proc = cph_proc.popen(
 			argv, shell=False,
 			stdin=subprocess.PIPE if payload is not None else None,
 			stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

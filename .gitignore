@@ -18,6 +18,8 @@ __pycache__/
 dist/
 .workbuddy-ai/
 .zcode/
+.box-agent/
+.box-agent-scratch/
 _fake_packages/
 tmp_*/
 *.mjs

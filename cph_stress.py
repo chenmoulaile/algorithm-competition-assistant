@@ -33,6 +33,10 @@ from .core.cph_build_mode import (get_mode as _build_mode,
                                   get_profile as _get_build_profile,
                                   profiles_for_file as _profiles_for_file)
 from .core import cph_checker
+from .core import cph_judge
+from .core.cph_locks import LockedDict
+from .core.cph_views import STRESS_FLAG, tag_plugin_view
+from .core import cph_proc
 from .Modules.ProcessManager import _LenientFormat
 from .Modules.build_artifact import (output_path_from_compile_cmd,
                                      isolate_output, resolve_artifact,
@@ -46,7 +50,7 @@ class _Aborted(Exception):
 # One session per stress run, keyed by the id of its output view. Several
 # files can be stress tested at the same time; each gets its own page, its
 # own scratch build directory and its own Stop.
-_sessions = {}
+_sessions = LockedDict()
 
 
 def _new_session(user_file, std_file, gen_file, time_limit, max_rounds,
@@ -331,9 +335,9 @@ def _native_pick(window, start_dir, title, on_done, on_fallback):
     def worker():
         picked = ''
         try:
-            proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE,
-                                    startupinfo=_hidden_startupinfo())
+            proc = cph_proc.popen(argv, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE,
+                                  startupinfo=cph_proc.hidden_startupinfo())
             out, _err = proc.communicate()
             text = (out or b'').decode('utf-8', 'replace').strip()
             if text:
@@ -534,7 +538,7 @@ def _pick_file(window, start_dir, title, candidates, on_done, ask=False):
 #: Setting carrying the full source path on a stress page. Without it two
 #: open main.cpp files shared one page: the second run cleared the first one's
 #: output and overwrote its session, leaving the old worker unstoppable.
-STRESS_SOURCE = 'cph_stress_source'
+STRESS_SOURCE = STRESS_FLAG
 
 
 def _stress_tag(view):
@@ -572,11 +576,8 @@ def _open_stress_view(view, user_file):
         stress_view.run_command('set_setting', {'setting': 'word_wrap', 'value': True})
         stress_view.run_command('set_setting', {'setting': 'fold_buttons', 'value': False})
         stress_view.run_command('set_setting', {'setting': 'line_numbers', 'value': False})
-    try:
-        stress_view.settings().set(STRESS_SOURCE,
-                                   os.path.normcase(os.path.abspath(user_file)))
-    except Exception:
-        pass
+    tag_plugin_view(stress_view, 'stress',
+                    value=os.path.normcase(os.path.abspath(user_file)))
 
     window.focus_view(stress_view)
     stress_view.run_command('select_all')
@@ -625,6 +626,78 @@ class CphStressWithOptionsCommand(sublime_plugin.TextCommand):
         _start_flow(self.view, True)
 
 
+def _begin_stress(view, user_file, std_file, gen_file, choose=False):
+    if not std_file or not os.path.exists(std_file):
+        sublime.error_message(t('file_not_found') + ': ' + str(std_file))
+        return
+    if not gen_file or not os.path.exists(gen_file):
+        sublime.error_message(t('file_not_found') + ': ' + str(gen_file))
+        return
+    # Comparing a program with itself passes every round, which reads like
+    # a clean result and means nothing - and "itself" includes the file
+    # under test, which the manual pickers were happy to hand back.
+    clash = None
+    if _same_program(std_file, gen_file):
+        clash = std_file
+    elif _same_program(std_file, user_file):
+        clash = std_file
+    elif _same_program(gen_file, user_file):
+        clash = gen_file
+    if clash:
+        sublime.error_message(t('stress_same_file',
+                                file=os.path.basename(clash)))
+        _start_flow(view, True)
+        return
+    # Stress feeds every round through a pipe. A problem that is judged from
+    # add.in / add.out would therefore read a file that is not there and
+    # print nothing - and since std and the generator get the same empty
+    # treatment, every round would "agree". A run that reports "1000 rounds
+    # all consistent" having compared nothing is the exact failure mode this
+    # batch exists to remove, so it is refused instead of being run.
+    io_spec = get_problem_io(user_file)
+    if (io_spec or {}).get('mode') == 'files':
+        sublime.error_message(t('stress_files_mode_refused',
+                                input=io_spec.get('input') or '',
+                                output=io_spec.get('output') or ''))
+        return
+    # per problem file, and nowhere else. This used to also write the pair
+    # into stress_std_file / stress_generator_file, which turned the last
+    # problem's files into the default for every later one: a fresh problem
+    # then "stress tested" against another problem's std and generator,
+    # without a dialog and without a hint on screen.
+    set_stress_files(user_file, std_file, gen_file)
+
+    try:
+        time_limit = float(get_settings().get('stress_time_limit_seconds', 2) or 2)
+    except (TypeError, ValueError):
+        time_limit = 2.0
+    if time_limit <= 0:
+        # 0 (or a negative value, or the string "0", which the `or 2`
+        # above cannot see through) reached the run loop as "no deadline":
+        # one looping round then hung the whole session with nothing on
+        # screen to say why. Clamp like the generator limit does.
+        time_limit = 2.0
+    try:
+        max_rounds = int(get_settings().get('stress_max_rounds', 1000) or 1000)
+    except (TypeError, ValueError):
+        max_rounds = 1000
+    # A negative/zero max (the `or 1000` above cannot catch -1) made the
+    # loop run zero times and report a bogus "all timeout"; an enormous
+    # value with no wall-clock cap ran forever. Clamp once, here, so both
+    # the choose and the direct path get the same bound.
+    max_rounds = _clamp_rounds(max_rounds)
+
+    if choose:
+        ask_limits(window, user_file, std_file, gen_file, time_limit,
+                   max_rounds, view)
+        return
+    sublime.status_message('%s: %s / %s'
+                           % (PACKAGE_NAME,
+                              os.path.basename(std_file),
+                              os.path.basename(gen_file)))
+    _launch(view, user_file, std_file, gen_file, time_limit, max_rounds)
+
+
 def _start_flow(view, choose=False):
     user_file = view.file_name()
     if not user_file:
@@ -663,75 +736,7 @@ def _start_flow(view, choose=False):
         else (None, None)
 
     def begin(std_file, gen_file):
-        if not std_file or not os.path.exists(std_file):
-            sublime.error_message(t('file_not_found') + ': ' + str(std_file))
-            return
-        if not gen_file or not os.path.exists(gen_file):
-            sublime.error_message(t('file_not_found') + ': ' + str(gen_file))
-            return
-        # Comparing a program with itself passes every round, which reads like
-        # a clean result and means nothing - and "itself" includes the file
-        # under test, which the manual pickers were happy to hand back.
-        clash = None
-        if _same_program(std_file, gen_file):
-            clash = std_file
-        elif _same_program(std_file, user_file):
-            clash = std_file
-        elif _same_program(gen_file, user_file):
-            clash = gen_file
-        if clash:
-            sublime.error_message(t('stress_same_file',
-                                    file=os.path.basename(clash)))
-            _start_flow(view, True)
-            return
-        # Stress feeds every round through a pipe. A problem that is judged from
-        # add.in / add.out would therefore read a file that is not there and
-        # print nothing - and since std and the generator get the same empty
-        # treatment, every round would "agree". A run that reports "1000 rounds
-        # all consistent" having compared nothing is the exact failure mode this
-        # batch exists to remove, so it is refused instead of being run.
-        io_spec = get_problem_io(user_file)
-        if (io_spec or {}).get('mode') == 'files':
-            sublime.error_message(t('stress_files_mode_refused',
-                                    input=io_spec.get('input') or '',
-                                    output=io_spec.get('output') or ''))
-            return
-        # per problem file, and nowhere else. This used to also write the pair
-        # into stress_std_file / stress_generator_file, which turned the last
-        # problem's files into the default for every later one: a fresh problem
-        # then "stress tested" against another problem's std and generator,
-        # without a dialog and without a hint on screen.
-        set_stress_files(user_file, std_file, gen_file)
-
-        try:
-            time_limit = float(get_settings().get('stress_time_limit_seconds', 2) or 2)
-        except (TypeError, ValueError):
-            time_limit = 2.0
-        if time_limit <= 0:
-            # 0 (or a negative value, or the string "0", which the `or 2`
-            # above cannot see through) reached the run loop as "no deadline":
-            # one looping round then hung the whole session with nothing on
-            # screen to say why. Clamp like the generator limit does.
-            time_limit = 2.0
-        try:
-            max_rounds = int(get_settings().get('stress_max_rounds', 1000) or 1000)
-        except (TypeError, ValueError):
-            max_rounds = 1000
-        # A negative/zero max (the `or 1000` above cannot catch -1) made the
-        # loop run zero times and report a bogus "all timeout"; an enormous
-        # value with no wall-clock cap ran forever. Clamp once, here, so both
-        # the choose and the direct path get the same bound.
-        max_rounds = _clamp_rounds(max_rounds)
-
-        if choose:
-            ask_limits(window, user_file, std_file, gen_file, time_limit,
-                       max_rounds, view)
-            return
-        sublime.status_message('%s: %s / %s'
-                               % (PACKAGE_NAME,
-                                  os.path.basename(std_file),
-                                  os.path.basename(gen_file)))
-        _launch(view, user_file, std_file, gen_file, time_limit, max_rounds)
+        _begin_stress(view, user_file, std_file, gen_file, choose)
 
     if remembered[0] and remembered[1]:
         begin(remembered[0], remembered[1])
@@ -875,14 +880,6 @@ class CphStopStressTestCommand(sublime_plugin.TextCommand):
             _finish_stress(sess)
             sublime.status_message(
                 'Algorithm Competition Assistant: ' + t('stress_none_running'))
-
-
-def _hidden_startupinfo():
-    if sublime.platform() != 'windows':
-        return None
-    startupinfo = subprocess.STARTUPINFO()
-    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    return startupinfo
 
 
 def _lang_entry(file):
@@ -1088,7 +1085,7 @@ def _kill_tree(proc):
             killer = subprocess.Popen(
                 ['taskkill', '/F', '/T', '/PID', str(pid)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                startupinfo=_hidden_startupinfo())
+                startupinfo=cph_proc.hidden_startupinfo())
             killer.wait(timeout=3)
             return
         except Exception:
@@ -1254,7 +1251,7 @@ def _popen_capture(cmd, cwd, input_text=None, shell=False, timeout=30, env=None,
         merged.update(env)
     else:
         merged = None
-    proc = subprocess.Popen(
+    proc = cph_proc.popen(
         cmd,
         cwd=cwd,
         shell=shell,
@@ -1262,18 +1259,36 @@ def _popen_capture(cmd, cwd, input_text=None, shell=False, timeout=30, env=None,
         stdin=subprocess.PIPE if input_text is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        startupinfo=_hidden_startupinfo(),
+        startupinfo=cph_proc.hidden_startupinfo(),
         start_new_session=(os.name != 'nt')
     )
     if sess is not None:
         sess['current_proc'] = proc
         _track_proc(sess, proc)
     data = input_text.encode('utf-8', 'replace') if isinstance(input_text, str) else input_text
+    # P1 (docs/REFACTOR_SPEC.md sec 2): stress used to run without any
+    # memory sampling. The sampler reads the OS peak (Windows
+    # PeakWorkingSetSize / POSIX VmHWM), so even a short program gets its
+    # real peak; the value lands on the session for the round's judge.
+    sampler = None
+    if sess is not None:
+        try:
+            from .Modules.memprobe import MemorySampler, bytes_to_mb
+            sampler = MemorySampler(proc.pid)
+            sampler.start()
+        except Exception:
+            sampler = None
     try:
         out, err = _communicate_abortable(proc, data, timeout, abort, sess=sess)
     finally:
         if sess is not None:
             sess['current_proc'] = None
+        if sampler is not None:
+            try:
+                peak = sampler.stop()
+                sess['last_memory_mb'] = bytes_to_mb(peak) if peak else None
+            except Exception:
+                pass
     # Use the same utf-8 -> console-codepage fallback as the run and checker
     # paths: a Chinese Windows generator printing GBK used to become
     # replacement chars here, and the bytes saved as the "correct" sample
@@ -1438,6 +1453,367 @@ def _record_stress_rounds(user_file, rounds):
         pass
 
 
+def _stress_prepare_context(sess):
+    """Compile the three programs and read the per-run limits and checker.
+
+    Returns a context dict, or None when a program failed to build (the
+    failure is already in the panel and the session has been stopped).
+    """
+    user_file = sess['user_file']
+    std_file = sess['std_file']
+    gen_file = sess['generator_file']
+    time_limit = sess['time_limit']
+    max_rounds = sess['max_rounds']
+    ok1, user_exe, why1 = _compile_program(user_file, sess=sess)
+    if not ok1:
+        sublime.set_timeout(
+            lambda w=why1: _append_stress(sess, 
+                '[Algorithm Competition Assistant] Failed to compile user program: '
+                + os.path.basename(user_file) + (': ' + w if w else '') + '\n'), 0)
+        _stop_stress(sess)
+        return
+
+    ok2, std_exe, why2 = _compile_program(std_file, sess=sess)
+    if not ok2:
+        sublime.set_timeout(
+            lambda w=why2: _append_stress(sess, 
+                '[Algorithm Competition Assistant] Failed to compile std: '
+                + os.path.basename(std_file) + (': ' + w if w else '') + '\n'), 0)
+        _stop_stress(sess)
+        return
+
+    ok3, gen_exe, why3 = _compile_program(gen_file, sess=sess)
+    if not ok3:
+        sublime.set_timeout(
+            lambda w=why3: _append_stress(sess, 
+                '[Algorithm Competition Assistant] Failed to compile generator: '
+                + os.path.basename(gen_file) + (': ' + w if w else '') + '\n'), 0)
+        _stop_stress(sess)
+        return
+
+    # Run the binaries that were just built instead of looking the run
+    # command up again every round, and keep the working directory of the
+    # source file (programs often read files next to it).
+    user_argv = _program_command(user_exe, user_file)
+    std_argv = _program_command(std_exe, std_file)
+    gen_argv = _program_command(gen_exe, gen_file)
+    user_cwd = os.path.dirname(user_file) or None
+    std_cwd = os.path.dirname(std_file) or None
+    gen_cwd = os.path.dirname(gen_file) or None
+
+    # The generator is allowed to take longer than the program under
+    # test: producing a large sample is not the same as solving it.
+    try:
+        generator_limit = float(
+            get_settings().get('stress_generator_time_limit_seconds', 10) or 10)
+    except (TypeError, ValueError):
+        generator_limit = 10.0
+    if generator_limit <= 0:
+        generator_limit = 10.0
+
+    # Multi-solution problems: comparing the two outputs line by line
+    # reports a difference on almost every round even though both are
+    # valid. When a checker is configured it decides instead.
+    checker_cfg = cph_checker.config(
+        (get_settings().get('run_settings') or []), user_file, get_settings())
+    checker_exe = None
+    if checker_cfg is not None:
+        exe, why = cph_checker.executable(checker_cfg)
+        if not exe:
+            sublime.set_timeout(
+                lambda w=why: _append_stress(sess, 
+                    '[Algorithm Competition Assistant] Failed to build checker: %s\n' % w), 0)
+            _stop_stress(sess)
+            return
+        checker_exe = exe
+
+    try:
+        float_tol = float(get_settings().get('float_tolerance', 0) or 0)
+    except (TypeError, ValueError):
+        float_tol = 0.0
+
+    started_extra = ''
+    if checker_exe is not None:
+        started_extra += '  checker: %s (%s)\n' % (
+            os.path.basename(str(checker_cfg.get('path') or '')),
+            checker_cfg.get('style') or 'testlib')
+    elif float_tol > 0:
+        started_extra += '  float tolerance: %g\n' % float_tol
+
+    sublime.set_timeout(
+        lambda: _append_stress(sess, 
+            '[Algorithm Competition Assistant] Stress test started\n'
+            '  user: %s\n  std:  %s\n  gen:  %s\n'
+            '  time limit: %ss/round, generator limit: %ss, max rounds: %d\n'
+            '%s\n'
+            % (os.path.basename(user_file), os.path.basename(std_file),
+               os.path.basename(gen_file), time_limit, generator_limit,
+               max_rounds, started_extra)
+        ), 0)
+
+    try:
+        wall_limit = float(get_settings().get('stress_max_wall_seconds', 0) or 0)
+    except (TypeError, ValueError):
+        wall_limit = 0.0
+    return {
+        'user_argv': user_argv,
+        'std_argv': std_argv,
+        'gen_argv': gen_argv,
+        'user_cwd': user_cwd,
+        'std_cwd': std_cwd,
+        'gen_cwd': gen_cwd,
+        'generator_limit': generator_limit,
+        'checker_cfg': checker_cfg,
+        'checker_exe': checker_exe,
+        'float_tol': float_tol,
+        'wall_limit': wall_limit,
+    }
+
+
+def _stress_round_programs(sess, ctx, round_count, state):
+    """Generator, user and std for one round.
+
+    Returns (action, data). action is None when the round can be compared,
+    'continue' to skip the round, or 'break' to end the run.
+    """
+    user_file = sess['user_file']
+    std_file = sess['std_file']
+    gen_file = sess['generator_file']
+    time_limit = sess['time_limit']
+    gen_argv = ctx['gen_argv']
+    gen_cwd = ctx['gen_cwd']
+    generator_limit = ctx['generator_limit']
+    user_argv = ctx['user_argv']
+    user_cwd = ctx['user_cwd']
+    std_argv = ctx['std_argv']
+    std_cwd = ctx['std_cwd']
+    gen_timeouts = state['gen_timeouts']
+    sess['current_round'] = round_count
+    # A fresh seed per round, handed to the generator through the
+    # environment (CPH_SEED) so a counterexample can be replayed:
+    # "found a counterexample" is only actionable when you can make
+    # the generator produce exactly that test again.
+    seed = random.randrange(1, 2147483647)
+    sess['current_seed'] = seed
+
+    # The generator gets its own, larger budget. Generating the test
+    # is legitimately slower than solving it, and measuring it with
+    # the program's limit made a correct setup stop at
+    # "Generator failed at round 1" (a timeout was reported as a
+    # failure because the TLE flag was dropped here).
+    ret, inp, gen_err, gen_tle = _run_program(
+        gen_argv or gen_file, '', cwd=gen_cwd,
+        time_limit=generator_limit,
+        env={'CPH_SEED': str(seed)}, sess=sess)
+    if _capture_truncated(sess):
+        return 'break', None
+    if gen_tle:
+        gen_timeouts += 1
+        state['gen_timeouts'] = gen_timeouts
+        state['gen_timeouts_total'] += 1
+        sublime.set_timeout(
+            lambda r=round_count, l=generator_limit: _append_stress(sess, 
+                '[Algorithm Competition Assistant] ' + t('stress_generator_tle', round=r, limit=l) + '\n'), 0)
+        if gen_timeouts >= 3:
+            sublime.set_timeout(
+                lambda l=generator_limit: _append_stress(sess, 
+                    '[Algorithm Competition Assistant] ' + t('stress_generator_limit_hint', limit=l) + '\n'), 0)
+            return 'break', None
+        return 'continue', None
+    # Only a *consecutive* generator timeout counts toward the limit.
+    # A round whose generator did not time out resets the streak, so
+    # three scattered timeouts do not stop the whole run.
+    gen_timeouts = 0
+    state['gen_timeouts'] = gen_timeouts
+    if ret != 0:
+        # Say *why*: exit code plus whatever the generator printed.
+        sublime.set_timeout(
+            lambda r=round_count, rc=ret, e=gen_err: _append_stress(sess, 
+                '[Algorithm Competition Assistant] ' + t('stress_generator_failed', round=r, code=rc)
+                + ('\n  ' + e.strip()[:500] if e.strip() else '') + '\n'), 0)
+        return 'break', None
+
+    ret1, user_out, user_err, tle1 = _run_program(
+        user_argv or user_file, inp, cwd=user_cwd, time_limit=time_limit, sess=sess)
+    if _capture_truncated(sess):
+        return 'break', None
+    user_memory_mb = sess.pop('last_memory_mb', None)
+    if tle1:
+        sublime.set_timeout(
+            lambda r=round_count: _append_stress(sess, 
+                '[Algorithm Competition Assistant] Round %d: user program TLE\n' % r), 0)
+        if not state['tle_hint_shown']:
+            # By far the most common cause on a correct solution: the
+            # compile command defines LOCAL, so a debug macro left
+            # inside the main loop prints O(n^2) of stderr. Saying it
+            # once saves a long hunt (and a stderr dump would be huge).
+            state['tle_hint_shown'] = True
+            sublime.set_timeout(
+                lambda: _append_stress(sess, 
+                    '[Algorithm Competition Assistant] ' + t('stress_tle_hint') + '\n'), 0)
+        return 'continue', None
+    if ret1 != 0:
+        # Two failures share one non-zero exit code and must not be
+        # reported the same way. A program that was never launched
+        # (missing binary, bad run_cmd) is a broken setup: comparing
+        # its empty output invented a counterexample that does not
+        # exist. A program that did run and then died - a signal, an
+        # NTSTATUS crash, abort(), or a plain `return 1` - failed on
+        # *this* input, and the input that crashes your program is the
+        # most valuable thing a stress run can hand you.
+        if _never_started(user_err):
+            sublime.set_timeout(
+                lambda e=user_err: _append_stress(sess, 
+                    '[Algorithm Competition Assistant] ' + t('stress_cannot_run',
+                                           program=os.path.basename(user_file),
+                                           reason=e.strip()[:300]) + '\n'), 0)
+            return 'break', None
+        sublime.set_timeout(
+            lambda rc=ret1, e=user_err, o=user_out: _on_stress_crash(
+                round_count, inp, rc, o, e, sess), 0)
+        return 'break', None
+
+    ret2, std_out, std_err, tle2 = _run_program(
+        std_argv or std_file, inp, cwd=std_cwd, time_limit=time_limit, sess=sess)
+    if _capture_truncated(sess):
+        return 'break', None
+    if tle2:
+        sublime.set_timeout(
+            lambda r=round_count: _append_stress(sess, 
+                '[Algorithm Competition Assistant] Round %d: std program TLE\n' % r), 0)
+        return 'continue', None
+    if ret2 != 0:
+        # The reference solution is what "correct" means in this whole
+        # setup. When it dies, the bytes it managed to print before
+        # dying are a truncation, and comparing that against a program
+        # that ran cleanly reports a counterexample - the user then
+        # "fixes" a solution that was already right. std running out of
+        # time is skipped above; std *dying* is a bug in std, so stop,
+        # name the exit code and its stderr, and save nothing.
+        if _never_started(std_err):
+            sublime.set_timeout(
+                lambda e=std_err: _append_stress(sess, 
+                    '[Algorithm Competition Assistant] ' + t('stress_cannot_run',
+                                           program=os.path.basename(std_file),
+                                           reason=e.strip()[:300]) + '\n'), 0)
+            return 'break', None
+        sublime.set_timeout(
+            lambda rc=ret2, e=std_err: _append_stress(sess,
+                '\n' + '=' * 60 + '\n[Algorithm Competition Assistant] '
+                + t('stress_program_died', round=round_count,
+                    program=os.path.basename(std_file), code=rc) + '\n'
+                + '[' + t('stress_stderr_for',
+                          program=os.path.basename(std_file)) + ']\n'
+                + (e.strip()[:2000] if e.strip() else '(empty stderr)') + '\n'
+                + '=' * 60 + '\n'), 0)
+        _stop_stress(sess)
+        return 'break', None
+    return None, {
+        'inp': inp,
+        'rtcode': ret1,
+        'user_out': user_out,
+        'user_err': user_err,
+        'user_memory_mb': user_memory_mb,
+        'std_out': std_out,
+        'std_err': std_err,
+    }
+
+
+def _stress_round_compare(sess, ctx, round_count, data, state):
+    """Compare the round outputs; True means stop the loop."""
+    user_file = sess['user_file']
+    checker_cfg = ctx['checker_cfg']
+    checker_exe = ctx['checker_exe']
+    float_tol = ctx['float_tol']
+    inp = data['inp']
+    ret1 = data['rtcode']
+    user_out = data['user_out']
+    user_err = data['user_err']
+    user_memory_mb = data['user_memory_mb']
+    std_out = data['std_out']
+    std_err = data['std_err']
+    state['compared'] += 1
+    checker_msg = ''
+    if checker_exe is not None:
+        # Both answers can be valid: let the checker decide. One
+        # scratch directory for the whole session: every round used
+        # to create and delete its own (three ~1 MB files), which
+        # churned ~3 GB of disk over 1000 rounds.
+        workdir = sess.get('checker_workdir')
+        if workdir is None:
+            try:
+                workdir = tempfile.mkdtemp(prefix='cph-stress-checker-')
+                register_temp_dir(workdir)
+            except Exception:
+                workdir = None
+            sess['checker_workdir'] = workdir
+        res = cph_checker.judge(checker_cfg, checker_exe, inp,
+                                user_out, std_out, workdir=workdir)
+        checker_msg = (res.get('message') or '').strip()
+        # Only a real disagreement is a counterexample. judge() also answers
+        # ok=False when the checker itself failed (timeout, could not be
+        # started, crashed, an exit code testlib does not define) - and treating
+        # that as a diff reported a counterexample the user's program may never
+        # have produced, then saved the std output as the 'correct' answer for
+        # that input, which polluted the sample file.
+        verdict_name = res.get('verdict')
+        if cph_checker.is_mismatch(res):
+            is_diff = True
+        elif res.get('ok'):
+            is_diff = False
+        else:
+            msg = t('stress_checker_failed', round=round_count,
+                verdict=verdict_name or 'unknown_error',
+                message=checker_msg or '-')
+            sublime.set_timeout(
+                lambda m=msg: _append_stress(sess,
+                    '\n[Algorithm Competition Assistant] ' + m + '\n'), 0)
+            _stop_stress(sess)
+            return True
+    else:
+        # Single judge kernel (docs/REFACTOR_SPEC.md sec 2): the same
+        # rules as serial/parallel/interactive. PE counts as AC
+        # (a whitespace-only difference is not a counterexample) and
+        # the configured float tolerance applies. time_limit_ms is
+        # left None: the loop enforces its own limit by killing the
+        # round (tle1 -> continue above); wall-clock around the call
+        # would bill process spawn to the program.
+        _entry = _lang_entry(user_file) or {}
+        _verdict = cph_judge.judge(
+            rtcode=ret1, runtime=0, time_limit_ms=None,
+            memory_limit_mb=_entry.get('memory_limit_mb'),
+            stderr=user_err, stdout=user_out,
+            expected_outputs=[std_out],
+            memory_used_mb=user_memory_mb,
+            float_tolerance=float_tol, regard_pe_as_ac=True)
+        is_diff = _verdict['name'] != 'AC'
+        if _verdict['name'] == 'MLE':
+            _used = user_memory_mb
+            _lim = _entry.get('memory_limit_mb')
+            _msg = t('stress_user_mle', round=round_count,
+                      used=('%.1f' % _used) if _used is not None else '?',
+                      limit=_lim)
+            sublime.set_timeout(
+                lambda m=_msg: _append_stress(
+                    sess, '\n[Algorithm Competition Assistant] ' + m + '\n'), 0)
+            return True
+
+    if is_diff:
+        sess['last_diff'] = {
+            'round': round_count,
+            'input': inp,
+            'user_output': user_out,
+            'std_output': std_out,
+            'checker_message': checker_msg,
+        }
+        sublime.set_timeout(
+            lambda m=checker_msg, ue=user_err, se=std_err: _on_stress_failed(
+                round_count, inp, user_out, std_out, m, sess,
+                user_err=ue, std_err=se), 0)
+        return True
+    return False
+
+
 def _run_stress_loop(sess):
     user_file = sess['user_file']
     std_file = sess['std_file']
@@ -1460,105 +1836,18 @@ def _run_stress_loop(sess):
         sublime.set_timeout(
             lambda: _append_stress(sess, '[Algorithm Competition Assistant] Compiling programs...\n'), 0)
 
-        ok1, user_exe, why1 = _compile_program(user_file, sess=sess)
-        if not ok1:
-            sublime.set_timeout(
-                lambda w=why1: _append_stress(sess, 
-                    '[Algorithm Competition Assistant] Failed to compile user program: '
-                    + os.path.basename(user_file) + (': ' + w if w else '') + '\n'), 0)
-            _stop_stress(sess)
+        ctx = _stress_prepare_context(sess)
+        if ctx is None:
             return
-
-        ok2, std_exe, why2 = _compile_program(std_file, sess=sess)
-        if not ok2:
-            sublime.set_timeout(
-                lambda w=why2: _append_stress(sess, 
-                    '[Algorithm Competition Assistant] Failed to compile std: '
-                    + os.path.basename(std_file) + (': ' + w if w else '') + '\n'), 0)
-            _stop_stress(sess)
-            return
-
-        ok3, gen_exe, why3 = _compile_program(gen_file, sess=sess)
-        if not ok3:
-            sublime.set_timeout(
-                lambda w=why3: _append_stress(sess, 
-                    '[Algorithm Competition Assistant] Failed to compile generator: '
-                    + os.path.basename(gen_file) + (': ' + w if w else '') + '\n'), 0)
-            _stop_stress(sess)
-            return
-
-        # Run the binaries that were just built instead of looking the run
-        # command up again every round, and keep the working directory of the
-        # source file (programs often read files next to it).
-        user_argv = _program_command(user_exe, user_file)
-        std_argv = _program_command(std_exe, std_file)
-        gen_argv = _program_command(gen_exe, gen_file)
-        user_cwd = os.path.dirname(user_file) or None
-        std_cwd = os.path.dirname(std_file) or None
-        gen_cwd = os.path.dirname(gen_file) or None
-
-        # The generator is allowed to take longer than the program under
-        # test: producing a large sample is not the same as solving it.
-        try:
-            generator_limit = float(
-                get_settings().get('stress_generator_time_limit_seconds', 10) or 10)
-        except (TypeError, ValueError):
-            generator_limit = 10.0
-        if generator_limit <= 0:
-            generator_limit = 10.0
-
-        # Multi-solution problems: comparing the two outputs line by line
-        # reports a difference on almost every round even though both are
-        # valid. When a checker is configured it decides instead.
-        checker_cfg = cph_checker.config(
-            (get_settings().get('run_settings') or []), user_file, get_settings())
-        checker_exe = None
-        if checker_cfg is not None:
-            exe, why = cph_checker.executable(checker_cfg)
-            if not exe:
-                sublime.set_timeout(
-                    lambda w=why: _append_stress(sess, 
-                        '[Algorithm Competition Assistant] Failed to build checker: %s\n' % w), 0)
-                _stop_stress(sess)
-                return
-            checker_exe = exe
-
-        try:
-            float_tol = float(get_settings().get('float_tolerance', 0) or 0)
-        except (TypeError, ValueError):
-            float_tol = 0.0
-
-        started_extra = ''
-        if checker_exe is not None:
-            started_extra += '  checker: %s (%s)\n' % (
-                os.path.basename(str(checker_cfg.get('path') or '')),
-                checker_cfg.get('style') or 'testlib')
-        elif float_tol > 0:
-            started_extra += '  float tolerance: %g\n' % float_tol
-
-        sublime.set_timeout(
-            lambda: _append_stress(sess, 
-                '[Algorithm Competition Assistant] Stress test started\n'
-                '  user: %s\n  std:  %s\n  gen:  %s\n'
-                '  time limit: %ss/round, generator limit: %ss, max rounds: %d\n'
-                '%s\n'
-                % (os.path.basename(user_file), os.path.basename(std_file),
-                   os.path.basename(gen_file), time_limit, generator_limit,
-                   max_rounds, started_extra)
-            ), 0)
-
-        try:
-            wall_limit = float(get_settings().get('stress_max_wall_seconds', 0) or 0)
-        except (TypeError, ValueError):
-            wall_limit = 0.0
+        wall_limit = ctx['wall_limit']
 
         round_count = 0
-        compared = 0
-        gen_timeouts = 0
-        # Streak vs total: gen_timeouts resets after every healthy round (it
-        # guards "3 in a row"), so the summary that read it always said 0.
-        gen_timeouts_total = 0
-        tle_hint_shown = False
+        state = {
+            'compared': 0,
+            'gen_timeouts': 0,
+            'gen_timeouts_total': 0,
+            'tle_hint_shown': False,
+        }
         for round_count in range(1, max_rounds + 1):
             if sess['stop_requested']:
                 sublime.set_timeout(
@@ -1579,190 +1868,20 @@ def _run_stress_loop(sess):
                         'Algorithm Competition Assistant: ' + t('stress_round', round=r)
                         + ' / %d' % max_rounds), 0)
 
-            sess['current_round'] = round_count
-            # A fresh seed per round, handed to the generator through the
-            # environment (CPH_SEED) so a counterexample can be replayed:
-            # "found a counterexample" is only actionable when you can make
-            # the generator produce exactly that test again.
-            seed = random.randrange(1, 2147483647)
-            sess['current_seed'] = seed
-
-            # The generator gets its own, larger budget. Generating the test
-            # is legitimately slower than solving it, and measuring it with
-            # the program's limit made a correct setup stop at
-            # "Generator failed at round 1" (a timeout was reported as a
-            # failure because the TLE flag was dropped here).
-            ret, inp, gen_err, gen_tle = _run_program(
-                gen_argv or gen_file, '', cwd=gen_cwd,
-                time_limit=generator_limit,
-                env={'CPH_SEED': str(seed)}, sess=sess)
-            if _capture_truncated(sess):
+            action, data = _stress_round_programs(sess, ctx, round_count, state)
+            if action == 'break':
                 break
-            if gen_tle:
-                gen_timeouts += 1
-                gen_timeouts_total += 1
-                sublime.set_timeout(
-                    lambda r=round_count, l=generator_limit: _append_stress(sess, 
-                        '[Algorithm Competition Assistant] ' + t('stress_generator_tle', round=r, limit=l) + '\n'), 0)
-                if gen_timeouts >= 3:
-                    sublime.set_timeout(
-                        lambda l=generator_limit: _append_stress(sess, 
-                            '[Algorithm Competition Assistant] ' + t('stress_generator_limit_hint', limit=l) + '\n'), 0)
-                    break
+            if action == 'continue':
                 continue
-            # Only a *consecutive* generator timeout counts toward the limit.
-            # A round whose generator did not time out resets the streak, so
-            # three scattered timeouts do not stop the whole run.
-            gen_timeouts = 0
-            if ret != 0:
-                # Say *why*: exit code plus whatever the generator printed.
-                sublime.set_timeout(
-                    lambda r=round_count, rc=ret, e=gen_err: _append_stress(sess, 
-                        '[Algorithm Competition Assistant] ' + t('stress_generator_failed', round=r, code=rc)
-                        + ('\n  ' + e.strip()[:500] if e.strip() else '') + '\n'), 0)
+            if _stress_round_compare(sess, ctx, round_count, data, state):
                 break
-
-            ret1, user_out, user_err, tle1 = _run_program(
-                user_argv or user_file, inp, cwd=user_cwd, time_limit=time_limit, sess=sess)
-            if _capture_truncated(sess):
-                break
-            if tle1:
-                sublime.set_timeout(
-                    lambda r=round_count: _append_stress(sess, 
-                        '[Algorithm Competition Assistant] Round %d: user program TLE\n' % r), 0)
-                if not tle_hint_shown:
-                    # By far the most common cause on a correct solution: the
-                    # compile command defines LOCAL, so a debug macro left
-                    # inside the main loop prints O(n^2) of stderr. Saying it
-                    # once saves a long hunt (and a stderr dump would be huge).
-                    tle_hint_shown = True
-                    sublime.set_timeout(
-                        lambda: _append_stress(sess, 
-                            '[Algorithm Competition Assistant] ' + t('stress_tle_hint') + '\n'), 0)
-                continue
-            if ret1 != 0:
-                # Two failures share one non-zero exit code and must not be
-                # reported the same way. A program that was never launched
-                # (missing binary, bad run_cmd) is a broken setup: comparing
-                # its empty output invented a counterexample that does not
-                # exist. A program that did run and then died - a signal, an
-                # NTSTATUS crash, abort(), or a plain `return 1` - failed on
-                # *this* input, and the input that crashes your program is the
-                # most valuable thing a stress run can hand you.
-                if _never_started(user_err):
-                    sublime.set_timeout(
-                        lambda e=user_err: _append_stress(sess, 
-                            '[Algorithm Competition Assistant] ' + t('stress_cannot_run',
-                                                   program=os.path.basename(user_file),
-                                                   reason=e.strip()[:300]) + '\n'), 0)
-                    break
-                sublime.set_timeout(
-                    lambda rc=ret1, e=user_err, o=user_out: _on_stress_crash(
-                        round_count, inp, rc, o, e, sess), 0)
-                break
-
-            ret2, std_out, std_err, tle2 = _run_program(
-                std_argv or std_file, inp, cwd=std_cwd, time_limit=time_limit, sess=sess)
-            if _capture_truncated(sess):
-                break
-            if tle2:
-                sublime.set_timeout(
-                    lambda r=round_count: _append_stress(sess, 
-                        '[Algorithm Competition Assistant] Round %d: std program TLE\n' % r), 0)
-                continue
-            if ret2 != 0:
-                # The reference solution is what "correct" means in this whole
-                # setup. When it dies, the bytes it managed to print before
-                # dying are a truncation, and comparing that against a program
-                # that ran cleanly reports a counterexample - the user then
-                # "fixes" a solution that was already right. std running out of
-                # time is skipped above; std *dying* is a bug in std, so stop,
-                # name the exit code and its stderr, and save nothing.
-                if _never_started(std_err):
-                    sublime.set_timeout(
-                        lambda e=std_err: _append_stress(sess, 
-                            '[Algorithm Competition Assistant] ' + t('stress_cannot_run',
-                                                   program=os.path.basename(std_file),
-                                                   reason=e.strip()[:300]) + '\n'), 0)
-                    break
-                sublime.set_timeout(
-                    lambda rc=ret2, e=std_err: _append_stress(sess,
-                        '\n' + '=' * 60 + '\n[Algorithm Competition Assistant] '
-                        + t('stress_program_died', round=round_count,
-                            program=os.path.basename(std_file), code=rc) + '\n'
-                        + '[' + t('stress_stderr_for',
-                                  program=os.path.basename(std_file)) + ']\n'
-                        + (e.strip()[:2000] if e.strip() else '(empty stderr)') + '\n'
-                        + '=' * 60 + '\n'), 0)
-                _stop_stress(sess)
-                break
-
-            compared += 1
-            checker_msg = ''
-            if checker_exe is not None:
-                # Both answers can be valid: let the checker decide. One
-                # scratch directory for the whole session: every round used
-                # to create and delete its own (three ~1 MB files), which
-                # churned ~3 GB of disk over 1000 rounds.
-                workdir = sess.get('checker_workdir')
-                if workdir is None:
-                    try:
-                        workdir = tempfile.mkdtemp(prefix='cph-stress-checker-')
-                        register_temp_dir(workdir)
-                    except Exception:
-                        workdir = None
-                    sess['checker_workdir'] = workdir
-                res = cph_checker.judge(checker_cfg, checker_exe, inp,
-                                        user_out, std_out, workdir=workdir)
-                checker_msg = (res.get('message') or '').strip()
-                # Only a real disagreement is a counterexample. judge() also answers
-                # ok=False when the checker itself failed (timeout, could not be
-                # started, crashed, an exit code testlib does not define) - and treating
-                # that as a diff reported a counterexample the user's program may never
-                # have produced, then saved the std output as the 'correct' answer for
-                # that input, which polluted the sample file.
-                verdict_name = res.get('verdict')
-                if cph_checker.is_mismatch(res):
-                    is_diff = True
-                elif res.get('ok'):
-                    is_diff = False
-                else:
-                    msg = t('stress_checker_failed', round=round_count,
-                        verdict=verdict_name or 'unknown_error',
-                        message=checker_msg or '-')
-                    sublime.set_timeout(
-                        lambda m=msg: _append_stress(sess,
-                            '\n[Algorithm Competition Assistant] ' + m + '\n'), 0)
-                    _stop_stress(sess)
-                    break
-            else:
-                # Same comparison rules as the judge-like runner (whitespace
-                # insensitive) plus the configured float tolerance, so a
-                # floating point problem no longer "fails" on the last digit.
-                is_diff = not outputs_equal(user_out, std_out, float_tol)
-
-            if is_diff:
-                sess['last_diff'] = {
-                    'round': round_count,
-                    'input': inp,
-                    'user_output': user_out,
-                    'std_output': std_out,
-                    'checker_message': checker_msg,
-                }
-                sublime.set_timeout(
-                    lambda m=checker_msg, ue=user_err, se=std_err: _on_stress_failed(
-                        round_count, inp, user_out, std_out, m, sess,
-                        user_err=ue, std_err=se), 0)
-                break
-
             if round_count <= 10 or round_count % 10 == 0:
                 sublime.set_timeout(
                     lambda r=round_count: _append_stress(sess, 
                         t('stress_round', round=r) + ' ... OK\n'
                     ), 0)
-
         else:
-            if compared:
+            if state['compared']:
                 sublime.set_timeout(
                     lambda: _append_stress(sess, 
                         '\n[Algorithm Competition Assistant] ' + t('stress_passed', rounds=round_count) + '\n'
@@ -1784,7 +1903,7 @@ def _run_stress_loop(sess):
         # same sentence as one where all 100 did real work. One summary line
         # makes the difference visible without reading the whole panel.
         sublime.set_timeout(
-            lambda r=round_count, c=compared, gt=gen_timeouts_total: _append_stress(sess, 
+            lambda r=round_count, c=state['compared'], gt=state['gen_timeouts_total']: _append_stress(sess, 
                 '[Algorithm Competition Assistant] ' + t('stress_summary', rounds=r, compared=c, timeouts=gt) + '\n'
             ), 0)
         # Always say the run is over: a panel that just stopped growing is

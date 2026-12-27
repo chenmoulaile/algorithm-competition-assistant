@@ -22,43 +22,10 @@ import sublime_plugin
 
 from .core.cph_settings import get_settings, is_run_supported_ext
 from .core.cph_i18n import t
-try:
-    from .core.cph_views import run_view_for
-except ImportError:
-    # A partial package upgrade can leave an OLD core/cph_views.py loaded
-    # while this root module is already new. Keep the plugin loadable.
-    def run_view_for(window, source_file):
-        if window is None or not source_file:
-            return None
-        want = os.path.normcase(os.path.normpath(source_file))
-        for view in window.views():
-            tagged = view.settings().get('cph_run_source')
-            if tagged and os.path.normcase(os.path.normpath(tagged)) == want:
-                return view
-        for view in window.views():
-            if (view.name() or '') == os.path.basename(source_file) + ' -run':
-                return view
-        return None
-
-
-def _hidden_startupinfo():
-	"""STARTUPINFO that keeps a console window from flashing (Windows).
-
-	Returns None elsewhere, so it can be passed to Popen unconditionally.
-	"""
-	try:
-		import sublime
-		windows = sublime.platform() == 'windows'
-	except Exception:
-		windows = os.name == 'nt'
-	if not windows:
-		return None
-	try:
-		info = subprocess.STARTUPINFO()
-		info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-		return info
-	except Exception:
-		return None
+# P2 5.2: one implementation only - core/cph_views.run_view_for and
+# core/cph_proc.hidden_startupinfo. The old fallback copies drifted apart.
+from .core.cph_views import run_view_for
+from .core.cph_proc import hidden_startupinfo as _hidden_startupinfo
 
 #: file -> token; a newer save bumps the token so the older timer does nothing
 _run_tokens = {}
@@ -157,9 +124,9 @@ def _format_file(view, entry, file_name, on_done=None):
 
 	def worker():
 		try:
-			proc = subprocess.Popen(expanded, shell=True,
-									cwd=os.path.dirname(file_name) or None,
-									startupinfo=_hidden_startupinfo())
+			from .core.cph_proc import popen as _cph_popen
+			proc = _cph_popen(expanded, shell=True,
+							  cwd=os.path.dirname(file_name) or None)
 			try:
 				proc.wait(timeout=60)
 			except subprocess.TimeoutExpired:

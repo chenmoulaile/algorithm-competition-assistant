@@ -175,7 +175,7 @@ class CphTestEditCommand(sublime_plugin.TextCommand):
 			delete_label=_i18n_t('delete'),
 			hint=hint,
 		)
-		self._phantom_html = '<style>' + styles + '</style>' + content
+		self._phantom_html = styles + content
 		self.update_phantom()
 
 	def update_phantom(self):

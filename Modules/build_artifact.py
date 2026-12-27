@@ -113,9 +113,36 @@ def resolve_artifact(expected, src_dir=None, started_at=None):
         return None
     if os.path.exists(expected):
         return expected
+    # P1 perf: every test point used to scan the whole directory again. The
+    # answer only changes when the directory changes, so cache by
+    # (expected, dir mtime, started_at-bucket). Directory mtime moves on any
+    # file create/delete/rename in it, which is what a compile does.
     folder = os.path.dirname(expected) or src_dir or '.'
     if not os.path.isdir(folder):
         return None
+    cache_key = (expected, started_at is not None)
+    try:
+        dir_stamp = os.stat(folder).st_mtime_ns
+    except Exception:
+        dir_stamp = None
+    hit = _ARTIFACT_SCAN_CACHE.get(cache_key)
+    # A cache hit is only valid when the directory has not changed AND the
+    # file is still on disk: callers may delete the artifact between runs.
+    if hit is not None and hit[0] == dir_stamp:
+        cached = hit[1]
+        if cached is None or os.path.exists(cached):
+            return cached
+    resolved = _scan_artifact(folder, expected, src_dir, started_at)
+    if len(_ARTIFACT_SCAN_CACHE) > 64:
+        _ARTIFACT_SCAN_CACHE.clear()
+    _ARTIFACT_SCAN_CACHE[cache_key] = (dir_stamp, resolved)
+    return resolved
+
+
+_ARTIFACT_SCAN_CACHE = {}
+
+
+def _scan_artifact(folder, expected, src_dir, started_at):
     wanted = os.path.basename(expected)
     suffix = os.path.splitext(wanted)[1].lower()
     # Keep the separator style of the caller: run commands mix the two and a

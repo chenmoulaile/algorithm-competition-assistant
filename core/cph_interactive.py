@@ -25,6 +25,8 @@ import tempfile
 import threading
 import time
 
+from .cph_verdict import is_crash_exit_code
+from .cph_judge import judge_interactive as judge_interactive_run
 from .cph_checker import (EXIT_CODES, decode_output, hidden_startupinfo,
 						  _reap)
 from .cph_i18n import t
@@ -200,12 +202,13 @@ def executable(cfg):
 		build_kwargs = {}
 		if os.name != 'nt':
 			build_kwargs['start_new_session'] = True
-		proc = subprocess.Popen(cmd, shell=True, stdin=None,
-								stdout=subprocess.PIPE,
-								stderr=subprocess.STDOUT,
-								cwd=cfg['dir'],
-								startupinfo=hidden_startupinfo(),
-								**build_kwargs)
+		from . import cph_proc
+		proc = cph_proc.popen(cmd, shell=True, stdin=None,
+							   stdout=subprocess.PIPE,
+							   stderr=subprocess.STDOUT,
+							   cwd=cfg['dir'],
+							   startupinfo=hidden_startupinfo(),
+							   **build_kwargs)
 		out = proc.communicate(timeout=_COMPILE_TIMEOUT)[0]
 	except subprocess.TimeoutExpired:
 		_reap(proc)
@@ -234,20 +237,256 @@ def _write(path, text):
 		f.write((text or '').encode('utf-8', 'replace'))
 
 
+def _open_interactive_solution(procs, make_solution, time_limit_ms,
+							  memory_limit_mb, output_limit, register_kill):
+	"""Create and configure the solution manager for one interaction."""
+	solution = make_solution()
+	procs['solution'] = solution
+	solution.set_separate_stderr(True)
+	# The dialogue is the input: a problem that also has saved file-IO
+	# names must not put the solution in files mode, where every prompt
+	# from the interactor is silently dropped (insert() is a no-op there).
+	if hasattr(solution, 'set_io_spec'):
+		try:
+			solution.set_io_spec({'mode': 'stdin'})
+		except Exception:
+			pass
+	if time_limit_ms:
+		solution.set_time_limit(time_limit_ms)
+	if memory_limit_mb:
+		# set_time_limit only stores the number; the watchdog below is
+		# what enforces it. Same for memory: the sampler has to know the
+		# limit before the process starts.
+		try:
+			solution.set_memory_limit(memory_limit_mb)
+		except Exception:
+			pass
+	# P1: the interactive path used to leave the solution with no output
+	# cap at all (a runaway print could exhaust the plugin host's memory).
+	# Hand the same max_output_bytes budget the serial manager gets.
+	if output_limit:
+		try:
+			solution.set_output_limit(output_limit)
+		except Exception:
+			pass
+	if register_kill is not None:
+		register_kill(solution.terminate)
+	return solution
+
+
+def _spawn_interactor(procs, exe, cwd, in_path, out_path, ans_path,
+					   register_kill):
+	"""Spawn the interactor process and register it for Stop / unload."""
+	prefix = list(exe) if isinstance(exe, list) else [exe]
+	# cwd must come from the config: with a command-style interactor
+	# ("python interactor.py") `exe` is a LIST and os.path.dirname() on it
+	# raised TypeError, so every interaction ended as UKE.
+	if cwd is None and isinstance(exe, str):
+		cwd = os.path.dirname(exe) or None
+	# Own session on POSIX: the timeout / cancel / unload paths call
+	# _reap(), which uses killpg only for a process leading its own group.
+	# Spawning in the host's group made a stalled interactor killpg the
+	# editor itself. Windows keeps taskkill /T from _reap().
+	proc_kwargs = {}
+	if os.name != 'nt':
+		proc_kwargs['start_new_session'] = True
+	from . import cph_proc
+	interactor = cph_proc.popen(
+		prefix + [in_path, out_path, ans_path], shell=False,
+		stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+		stderr=subprocess.PIPE, cwd=cwd,
+		startupinfo=hidden_startupinfo(), **proc_kwargs)
+	procs['interactor'] = interactor
+	# The pool tracks the solution manager, but the interactor is a bare
+	# Popen: register it for plugin unload and for the panel's Stop.
+	live_key = 'interactor:%s:%s' % (os.getpid(), interactor.pid)
+	procs['live_key'] = live_key
+	register_live(live_key,
+				  lambda p=interactor: p.poll() is None,
+				  lambda p=interactor: _reap(p))
+	if register_kill is not None:
+		register_kill(lambda p=interactor: _reap(p))
+	return interactor, live_key
+
+
+def _start_interactive_pumps(solution, interactor, stop, collected):
+	"""Start the three pump threads and return them."""
+	def pump_solution():
+		"""选手 -> interactor（同时留一份给面板显示）。
+
+		成块搬运（4096）：read(bfsize) 的语义是"有数据即返回"，所以块
+		大小只影响圈数，不影响交互性；逐字节那版每次对话行要跑上千圈。
+		"""
+		while not stop.is_set():
+			try:
+				chunk = solution.read(bfsize=4096)
+			except Exception:
+				return
+			if not chunk:
+				# The solution said its last word: pass the EOF on to the
+				# interactor, whose readline()/cin loop would otherwise
+				# wait forever and push the whole dialogue to the deadline.
+				try:
+					interactor.stdin.close()
+				except Exception:
+					pass
+				return
+			collected['solution'].append(chunk)
+			try:
+				interactor.stdin.write(chunk.encode('utf-8', 'replace'))
+				interactor.stdin.flush()
+			except Exception:
+				return
+
+	def pump_interactor():
+		"""interactor -> 选手。"""
+		while not stop.is_set():
+			try:
+				# read1(): at most one low-level read, so a short prompt
+				# still comes through immediately; plain read(4096) would
+				# block until the full 4096 bytes and deadlock a dialogue
+				# whose prompts are shorter than that.
+				chunk = interactor.stdout.read1(4096)
+			except Exception:
+				return
+			if not chunk:
+				# The interactor judged and left: pass the EOF on to the
+				# solution, whose `while (cin >> x)` would otherwise block
+				# on stdin until the deadline - and the timed-out branch
+				# below then overrode the interactor's exit code, turning
+				# every truly accepted interaction into a TLE.
+				try:
+					solution.close_stdin()
+				except Exception:
+					pass
+				return
+			# One decode, used for both the transcript and the pipe.
+			decoded = decode_output(chunk)
+			collected['interactor'].append(decoded)
+			try:
+				solution.insert(decoded)
+			except Exception:
+				return
+
+	def pump_interactor_err():
+		"""Drain the interactor's stderr.
+
+		An interactor explains itself there (testlib's quitf writes to
+		stderr), and an unread pipe fills up and blocks the interactor
+		once the buffer is full - a deadlock that looked like a TLE.
+		"""
+		while not stop.is_set():
+			try:
+				chunk = interactor.stderr.read1(4096)
+			except Exception:
+				return
+			if not chunk:
+				return
+			collected['interactor_err'].append(decode_output(chunk))
+
+	threads = [threading.Thread(target=pump_solution),
+			   threading.Thread(target=pump_interactor),
+			   threading.Thread(target=pump_interactor_err)]
+	for thread in threads:
+		thread.daemon = True
+		thread.start()
+	return threads
+
+
+def _wait_interactive_dialogue(interactor, solution, cancel,
+							   solution_deadline, deadline):
+	"""Wait for the dialogue to finish, time out, or be cancelled."""
+	timed_out = False
+	solution_timed_out = False
+	cancelled = False
+	interactor_done_at = None
+	while True:
+		if interactor.poll() is not None and solution.is_stopped() is not None:
+			break
+		if interactor.poll() is not None:
+			# The interactor has judged and exited, but a solution that ignores
+			# the EOF the pump forwards never exits on its own. Without a grace
+			# window the loop ran to the wall deadline and the TLE branch below
+			# overwrote the verdict the interactor had already given - an AC or a
+			# WA reported as TLE.
+			if interactor_done_at is None:
+				interactor_done_at = time.monotonic()
+			elif (time.monotonic() - interactor_done_at
+				> _INTERACTOR_GRACE_SECONDS):
+				break
+		if cancel is not None and cancel.is_set():
+			cancelled = True
+			break
+		if (solution_deadline is not None
+			and time.monotonic() > solution_deadline
+			and solution.is_stopped() is None):
+			solution_timed_out = True
+			try:
+				solution.terminate()
+			except Exception:
+				pass
+			_reap(interactor)
+			break
+		if time.monotonic() > deadline:
+			timed_out = True
+			break
+		time.sleep(0.01)
+	return timed_out, solution_timed_out, cancelled
+
+
+def _finish_interactive_result(result, solution, interactor, memory,
+							   runtime, solution_err, solution_output,
+							   interactor_output, interactor_error,
+							   cancelled, solution_timed_out, timed_out,
+							   memory_limit_mb):
+	"""Apply the judge kernel and fill the result of a finished dialogue."""
+	code = interactor.poll()
+	solution_code = solution.is_stopped()
+	# Single judge kernel (docs/REFACTOR_SPEC.md sec 2): the interactor's
+	# exit code is the output verdict, but the same objective rules run
+	# first and in the same order as get_verdict_by_code (stop -> timeout
+	# -> solution crash -> memory -> crash text). stdout is the dialogue
+	# of the protocol and never a crash signature; only stderr is.
+	verdict_obj = judge_interactive_run(
+		code, solution_code,
+		cancelled=cancelled,
+		timed_out=bool(solution_timed_out or timed_out),
+		memory_used_mb=memory,
+		memory_limit_mb=memory_limit_mb,
+		solution_stderr=solution_err,
+		solution_stdout=solution_output,
+		output_capped=bool(getattr(solution, 'output_capped', False)),
+	)
+	verdict = verdict_obj['name']
+
+	result.update(
+		rtcode=code, stdout=solution_output, stderr=solution_err,
+		runtime=runtime, memory=memory,
+		verdict=verdict_obj,
+		interactor_output=interactor_output,
+	)
+	if verdict in ('wrong_answer', 'presentation_error',
+				   'partially_correct', 'unknown_error', 'runtime_error'):
+		# The interactor's own message is the only explanation available:
+		# prefer its stderr (that is where testlib writes quitf), and fall
+		# back to the prompts it sent when it stayed silent.
+		result['message'] = (interactor_error or interactor_output.strip())[-1000:]
+
+
 def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 			 cwd=None, cancel=None, register_kill=None, wall_time_limit_ms=None,
-			 memory_limit_mb=None):
+			 memory_limit_mb=None, output_limit=0):
 	"""Run one interaction and return a result dict.
 
 	Same shape as cph_parallel._run_one so the panel code can be shared:
 	{'rtcode','stdout','stderr','runtime','memory','verdict','crash','error',
 	 'message','interactor_output'}
 
-	`time_limit_ms` is the SOLUTION's own limit (it is applied with
-	`set_time_limit`); `wall_time_limit_ms`, when given, is the interactor's
+	time_limit_ms is the SOLUTION's own limit (it is applied with
+	set_time_limit); wall_time_limit_ms, when given, is the interactor's
 	limit and only widens the overall dialogue deadline, so the solution is
 	never handed the interactor's (larger) limit by mistake.
-	`cancel` is the run panel's threading.Event and `register_kill` receives
+	cancel is the run panel's threading.Event and register_kill receives
 	callables that terminate this dialogue's two processes, so closing the
 	panel / Ctrl+X can stop an interactive batch (the pool itself only knows
 	about the per-case runner, not the processes it creates).
@@ -266,6 +505,7 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 	solution = None
 	interactor = None
 	live_key = None
+	procs = {'solution': None, 'interactor': None, 'live_key': None}
 	stop = threading.Event()
 	collected = {'solution': [], 'interactor': [], 'interactor_err': []}
 
@@ -282,138 +522,17 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 		_write(out_path, '')
 		_write(ans_path, answer_text)
 
-		solution = make_solution()
-		solution.set_separate_stderr(True)
-		# The dialogue is the input: a problem that also has saved file-IO
-		# names must not put the solution in files mode, where every prompt
-		# from the interactor is silently dropped (insert() is a no-op there).
-		if hasattr(solution, 'set_io_spec'):
-			try:
-				solution.set_io_spec({'mode': 'stdin'})
-			except Exception:
-				pass
-		if time_limit_ms:
-			solution.set_time_limit(time_limit_ms)
-		if memory_limit_mb:
-			# set_time_limit only stores the number; the watchdog below is
-			# what enforces it. Same for memory: the sampler has to know the
-			# limit before the process starts.
-			try:
-				solution.set_memory_limit(memory_limit_mb)
-			except Exception:
-				pass
-		if register_kill is not None:
-			register_kill(solution.terminate)
-
-		prefix = list(exe) if isinstance(exe, list) else [exe]
-		# cwd must come from the config: with a command-style interactor
-		# ("python interactor.py") `exe` is a LIST and os.path.dirname() on it
-		# raised TypeError, so every interaction ended as UKE.
-		if cwd is None and isinstance(exe, str):
-			cwd = os.path.dirname(exe) or None
-		# Own session on POSIX: the timeout / cancel / unload paths call
-		# _reap(), which uses killpg only for a process leading its own group.
-		# Spawning in the host's group made a stalled interactor killpg the
-		# editor itself. Windows keeps taskkill /T from _reap().
-		proc_kwargs = {}
-		if os.name != 'nt':
-			proc_kwargs['start_new_session'] = True
-		interactor = subprocess.Popen(
-			prefix + [in_path, out_path, ans_path], shell=False,
-			stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-			stderr=subprocess.PIPE, cwd=cwd,
-			startupinfo=hidden_startupinfo(), **proc_kwargs)
-		# The pool tracks the solution manager, but the interactor is a bare
-		# Popen: register it for plugin unload and for the panel's Stop.
-		live_key = 'interactor:%s:%s' % (os.getpid(), interactor.pid)
-		register_live(live_key,
-					  lambda p=interactor: p.poll() is None,
-					  lambda p=interactor: _reap(p))
-		if register_kill is not None:
-			register_kill(lambda p=interactor: _reap(p))
+		solution = _open_interactive_solution(
+			procs, make_solution, time_limit_ms, memory_limit_mb,
+			output_limit, register_kill)
+		interactor, live_key = _spawn_interactor(
+			procs, exe, cwd, in_path, out_path, ans_path, register_kill)
 
 		started = time.monotonic()
 		solution.run_file()
 
-		def pump_solution():
-			"""选手 -> interactor（同时留一份给面板显示）。
-
-			成块搬运（4096）：read(bfsize) 的语义是"有数据即返回"，所以块
-			大小只影响圈数，不影响交互性；逐字节那版每次对话行要跑上千圈。
-			"""
-			while not stop.is_set():
-				try:
-					chunk = solution.read(bfsize=4096)
-				except Exception:
-					return
-				if not chunk:
-					# The solution said its last word: pass the EOF on to the
-					# interactor, whose readline()/cin loop would otherwise
-					# wait forever and push the whole dialogue to the deadline.
-					try:
-						interactor.stdin.close()
-					except Exception:
-						pass
-					return
-				collected['solution'].append(chunk)
-				try:
-					interactor.stdin.write(chunk.encode('utf-8', 'replace'))
-					interactor.stdin.flush()
-				except Exception:
-					return
-
-		def pump_interactor():
-			"""interactor -> 选手。"""
-			while not stop.is_set():
-				try:
-					# read1(): at most one low-level read, so a short prompt
-					# still comes through immediately; plain read(4096) would
-					# block until the full 4096 bytes and deadlock a dialogue
-					# whose prompts are shorter than that.
-					chunk = interactor.stdout.read1(4096)
-				except Exception:
-					return
-				if not chunk:
-					# The interactor judged and left: pass the EOF on to the
-					# solution, whose `while (cin >> x)` would otherwise block
-					# on stdin until the deadline - and the timed-out branch
-					# below then overrode the interactor's exit code, turning
-					# every truly accepted interaction into a TLE.
-					try:
-						solution.close_stdin()
-					except Exception:
-						pass
-					return
-				# One decode, used for both the transcript and the pipe.
-				decoded = decode_output(chunk)
-				collected['interactor'].append(decoded)
-				try:
-					solution.insert(decoded)
-				except Exception:
-					return
-
-		def pump_interactor_err():
-			"""Drain the interactor's stderr.
-
-			An interactor explains itself there (testlib's quitf writes to
-			stderr), and an unread pipe fills up and blocks the interactor
-			once the buffer is full - a deadlock that looked like a TLE.
-			"""
-			while not stop.is_set():
-				try:
-					chunk = interactor.stderr.read1(4096)
-				except Exception:
-					return
-				if not chunk:
-					return
-				collected['interactor_err'].append(decode_output(chunk))
-
-		threads = [threading.Thread(target=pump_solution),
-				   threading.Thread(target=pump_interactor),
-				   threading.Thread(target=pump_interactor_err)]
-		for thread in threads:
-			thread.daemon = True
-			thread.start()
+		threads = _start_interactive_pumps(solution, interactor, stop,
+										   collected)
 
 		# Overall wall clock may be wider than the solution's own limit: the
 		# interactor has its own (default 20s) budget for the dialogue.
@@ -429,41 +548,8 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 			# solution flipped near-limit ACs into TLE.
 			clock_start = getattr(solution, 'spawn_time', None) or started
 			solution_deadline = clock_start + float(time_limit_ms) / 1000.0 + _GRACE_SECONDS
-		timed_out = False
-		solution_timed_out = False
-		cancelled = False
-		interactor_done_at = None
-		while True:
-			if interactor.poll() is not None and solution.is_stopped() is not None:
-				break
-			if interactor.poll() is not None:
-				# The interactor has judged and exited, but a solution that ignores
-				# the EOF the pump forwards never exits on its own. Without a grace
-				# window the loop ran to the wall deadline and the TLE branch below
-				# overwrote the verdict the interactor had already given - an AC or a
-				# WA reported as TLE.
-				if interactor_done_at is None:
-					interactor_done_at = time.monotonic()
-				elif (time.monotonic() - interactor_done_at
-					> _INTERACTOR_GRACE_SECONDS):
-					break
-			if cancel is not None and cancel.is_set():
-				cancelled = True
-				break
-			if (solution_deadline is not None
-				and time.monotonic() > solution_deadline
-				and solution.is_stopped() is None):
-				solution_timed_out = True
-				try:
-					solution.terminate()
-				except Exception:
-					pass
-				_reap(interactor)
-				break
-			if time.monotonic() > deadline:
-				timed_out = True
-				break
-			time.sleep(0.01)
+		timed_out, solution_timed_out, cancelled = _wait_interactive_dialogue(
+			interactor, solution, cancel, solution_deadline, deadline)
 
 		stop.set()
 		if cancelled or timed_out:
@@ -492,70 +578,19 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 		except Exception:
 			memory = None
 
-		code = interactor.poll()
-		solution_code = solution.is_stopped()
-		if cancelled:
-			verdict = 'skipped'
-		elif solution_timed_out:
-			# Our watchdog killed the solution at its own limit; a crash
-			# signature in stderr keeps the more specific RE.
-			verdict = ('runtime_error'
-					   if looks_like_crash(solution_err or solution_output)
-					   else 'time_limit_exceed')
-		elif timed_out:
-			verdict = ('runtime_error'
-					   if looks_like_crash(solution_err or solution_output)
-					   else 'time_limit_exceed')
-		elif code is None:
-			verdict = 'unknown_error'
-		else:
-			verdict = EXIT_CODES.get(code, 'unknown_error')
-			if code < 0:
-				verdict = 'runtime_error'
-			# The interactor's exit code alone is not enough: a solution that
-			# crashed (or was killed) can still leave a "success" code behind,
-			# e.g. an interactor that quit()s AC on first output before the
-			# solution dereferences a null pointer. Only override the
-			# interactor's SUCCESS verdicts, and only when the solution really
-			# exited non-zero or its stderr looks like a crash; leave
-			# the interactor's WA/TLE/... decisions untouched. stdout is the
-			# legitimate dialogue the solution sends to the interactor and may
-			# legally contain crash-like words (e.g. "runtime error:"), so it
-			# must NOT take part in this check: stderr is the trusted source of
-			# crash signatures here.
-			if (verdict in ('accepted', 'presentation_error',
-							'partially_correct')
-					and (solution_code not in (None, 0)
-						 or looks_like_crash(solution_err))):
-				verdict = 'runtime_error'
-		# Peak memory counts even when the interactor said AC: a solution
-		# over the limit was not accepted by the judge either.
-		if (memory_limit_mb and memory is not None
-				and memory > memory_limit_mb
-				and verdict in ('accepted', 'presentation_error',
-								'partially_correct')):
-			verdict = 'memory_limit_exceed'
-
-		result.update(
-			rtcode=code, stdout=solution_output, stderr=solution_err,
-			runtime=runtime, memory=memory,
-			verdict=get_verdict(verdict),
-			interactor_output=interactor_output,
-		)
-		if verdict in ('wrong_answer', 'presentation_error',
-					   'partially_correct', 'unknown_error', 'runtime_error'):
-			# The interactor's own message is the only explanation available:
-			# prefer its stderr (that is where testlib writes quitf), and fall
-			# back to the prompts it sent when it stayed silent.
-			result['message'] = (interactor_error or interactor_output.strip())[-1000:]
+		_finish_interactive_result(
+			result, solution, interactor, memory, runtime, solution_err,
+			solution_output, interactor_output, interactor_error, cancelled,
+			solution_timed_out, timed_out, memory_limit_mb)
 	except Exception as e:
 		result['error'] = '%s: %s' % (type(e).__name__, e)
 		result['verdict'] = get_verdict('unknown_error')
 	finally:
 		stop.set()
+		live_key = procs.get('live_key')
 		if live_key is not None:
 			unregister_live(live_key)
-		for proc in (solution, interactor):
+		for proc in (procs.get('solution'), procs.get('interactor')):
 			if proc is None:
 				continue
 			try:

@@ -295,6 +295,144 @@ def request_allowed(get_header):
     return True
 
 
+def _handle_incoming(data):
+    tests = data.get('tests', []) or []
+    problem_name = data.get('name', '')
+    time_limit_ms = _as_int(data.get('timeLimit'))
+    memory_limit_mb = _as_int(data.get('memoryLimit'))
+
+    incoming = []
+    for test in tests:
+        output = (test.get('output') or '').strip()
+        incoming.append({
+            'test': test.get('input', ''),
+            'correct_answers': [output] if output else [],
+        })
+
+    # 1. Resolve the target on the main thread (it touches views and
+    # may create a file). Bounded wait: a wedged UI must not wedge
+    # the listener with it.
+    holder = {}
+    done = threading.Event()
+
+    def _resolve():
+        try:
+            holder['target'] = resolve_target(
+                problem_name, data.get('url') or '',
+                time_limit_ms, memory_limit_mb)
+        except Exception as e:
+            holder['error'] = e
+        finally:
+            done.set()
+
+    try:
+        sublime.set_timeout(_resolve, 0)
+    except Exception as e:
+        _debug_log('target resolve dispatch failed: %s' % e)
+        return
+    if not done.wait(10.0):
+        _debug_log('target resolve timed out after 10s; POST dropped')
+        return
+    if 'error' in holder:
+        print(t('error_handling_post', error=str(holder['error'])))
+        return
+
+    target = holder.get('target')
+    if target is None or not target.file_name():
+        _debug_log('incoming "%s" tests=%d mode=%s -> no target'
+                   % (problem_name, len(incoming), _target_mode()))
+        sublime.set_timeout(
+            lambda: sublime.status_message(t('listener_no_target')), 0)
+        return
+
+    file_name = target.file_name()
+    _debug_log('incoming "%s" tests=%d tl=%s ml=%s mode=%s -> %s'
+               % (problem_name, len(incoming), time_limit_ms,
+                  memory_limit_mb, _target_mode(), file_name))
+
+    # 2. Write HERE, on the HTTP thread. encode_value / decode_value
+    # are pure converters and the data is plain str/list/dict, so
+    # none of this touches view state.
+    identity = (str(problem_name or '').strip().lower(),
+                str((data.get('url') or '')).strip().lower())
+    # Without a usable name AND url there is no reliable identity:
+    # treat every such POST as a different problem (merge only).
+    meaningful = bool(identity[0] or identity[1])
+    try:
+        # Read+write as one critical section: the run panel's async
+        # save may be writing the same file at this instant, and two
+        # handler threads may be processing the same burst. The seen
+        # check and the record must be atomic, otherwise both threads
+        # merge and the second re-grab never clears old samples.
+        with tests_lock():
+            with _seen_lock:
+                seen = _seen_problems_by_file.get(file_name)
+            same_problem = meaningful and seen is not None and identity in seen
+            if _target_mode() == _TARGET_CURRENT and same_problem and incoming:
+                # 同一题重抓：先清空旧样例，只写刚抓到的这一批。
+                saved, _total = replace_tests(file_name, incoming)
+                conflicts = []
+            else:
+                # 首次写入 / 不同题（列表页 burst）/ new_file：合并保留旧样例。
+                merged, conflicts = _merge_with_stored(file_name, incoming)
+                saved = save_tests(file_name, merged)
+            if saved and meaningful and _target_mode() == _TARGET_CURRENT:
+                # Record regardless of which branch wrote the samples: a
+                # burst's A/B/C must all be remembered so re-grabbing any
+                # of them later is recognized. Empty identities are skipped.
+                with _seen_lock:
+                    _seen_problems_by_file.setdefault(file_name, set()).add(identity)
+    except Exception as e:
+        print(t('error_handling_post', error=str(e)))
+        return
+    if not saved:
+        # A status_message flashes past while the browser has already
+        # been answered with 200 "ok": the click looked accepted and
+        # the samples were not on disk. notify_io_error names the
+        # file and the OS reason (it must run on the main thread).
+        payload = file_name
+
+        def _report_io_error():
+            if not notify_io_error(payload):
+                sublime.status_message(t('import_save_failed'))
+        sublime.set_timeout(_report_io_error, 0)
+        return
+    remember_limits(file_name, time_limit_ms, memory_limit_mb)
+    print('[Algorithm Competition Assistant] %s' % t('new_test_file_path', path=file_name))
+
+    count = len(incoming)
+    tl = time_limit_ms if time_limit_ms is not None else '-'
+    ml = memory_limit_mb if memory_limit_mb is not None else '-'
+
+    # 3. UI feedback + optional auto-run, back on the main thread.
+    # Auto-run only where it can mean something. `new_file` just
+    # created an empty problem file: there is no code to test yet,
+    # and a panel plus a compile for every click is memory spent on
+    # nothing. `current_file` fills the file being written, and
+    # running its samples right there is the point.
+    # The panel belongs to the file that was resolved above: the
+    # view the request arrived on may have been closed by
+    # auto-create, and running a command on a closed view raised.
+    def _ui():
+        if conflicts:
+            sublime.status_message(t('answer_conflict_kept'))
+        if _target_mode() == _TARGET_CURRENT and _should_run(file_name):
+            target.run_command('cph_view_tester', {
+                'action': 'make_opd',
+                'time_limit_ms': time_limit_ms,
+                'memory_limit_mb': memory_limit_mb,
+            })
+        # Naming the destination is the one thing the user could not
+        # tell: "已接收题目" alone does not say whether it landed in the
+        # file he was looking at or in a newly created one.
+        sublime.status_message(t('tests_received',
+                                 name=problem_name or '?',
+                                 count=count, time=tl, memory=ml,
+                                 file=os.path.basename(file_name)))
+    sublime.set_timeout(_ui, 0)
+
+
+
 def build_handler():
     """Build the request handler class, importing http.server on first use.
 
@@ -372,140 +510,8 @@ def build_handler():
             self._process_incoming(data)
 
         def _process_incoming(self, data):
-            tests = data.get('tests', []) or []
-            problem_name = data.get('name', '')
-            time_limit_ms = _as_int(data.get('timeLimit'))
-            memory_limit_mb = _as_int(data.get('memoryLimit'))
+            _handle_incoming(data)
 
-            incoming = []
-            for test in tests:
-                output = (test.get('output') or '').strip()
-                incoming.append({
-                    'test': test.get('input', ''),
-                    'correct_answers': [output] if output else [],
-                })
-
-            # 1. Resolve the target on the main thread (it touches views and
-            # may create a file). Bounded wait: a wedged UI must not wedge
-            # the listener with it.
-            holder = {}
-            done = threading.Event()
-
-            def _resolve():
-                try:
-                    holder['target'] = resolve_target(
-                        problem_name, data.get('url') or '',
-                        time_limit_ms, memory_limit_mb)
-                except Exception as e:
-                    holder['error'] = e
-                finally:
-                    done.set()
-
-            try:
-                sublime.set_timeout(_resolve, 0)
-            except Exception as e:
-                _debug_log('target resolve dispatch failed: %s' % e)
-                return
-            if not done.wait(10.0):
-                _debug_log('target resolve timed out after 10s; POST dropped')
-                return
-            if 'error' in holder:
-                print(t('error_handling_post', error=str(holder['error'])))
-                return
-
-            target = holder.get('target')
-            if target is None or not target.file_name():
-                _debug_log('incoming "%s" tests=%d mode=%s -> no target'
-                           % (problem_name, len(incoming), _target_mode()))
-                sublime.set_timeout(
-                    lambda: sublime.status_message(t('listener_no_target')), 0)
-                return
-
-            file_name = target.file_name()
-            _debug_log('incoming "%s" tests=%d tl=%s ml=%s mode=%s -> %s'
-                       % (problem_name, len(incoming), time_limit_ms,
-                          memory_limit_mb, _target_mode(), file_name))
-
-            # 2. Write HERE, on the HTTP thread. encode_value / decode_value
-            # are pure converters and the data is plain str/list/dict, so
-            # none of this touches view state.
-            identity = (str(problem_name or '').strip().lower(),
-                        str((data.get('url') or '')).strip().lower())
-            # Without a usable name AND url there is no reliable identity:
-            # treat every such POST as a different problem (merge only).
-            meaningful = bool(identity[0] or identity[1])
-            try:
-                # Read+write as one critical section: the run panel's async
-                # save may be writing the same file at this instant, and two
-                # handler threads may be processing the same burst. The seen
-                # check and the record must be atomic, otherwise both threads
-                # merge and the second re-grab never clears old samples.
-                with tests_lock():
-                    with _seen_lock:
-                        seen = _seen_problems_by_file.get(file_name)
-                    same_problem = meaningful and seen is not None and identity in seen
-                    if _target_mode() == _TARGET_CURRENT and same_problem and incoming:
-                        # 同一题重抓：先清空旧样例，只写刚抓到的这一批。
-                        saved, _total = replace_tests(file_name, incoming)
-                        conflicts = []
-                    else:
-                        # 首次写入 / 不同题（列表页 burst）/ new_file：合并保留旧样例。
-                        merged, conflicts = _merge_with_stored(file_name, incoming)
-                        saved = save_tests(file_name, merged)
-                    if saved and meaningful and _target_mode() == _TARGET_CURRENT:
-                        # Record regardless of which branch wrote the samples: a
-                        # burst's A/B/C must all be remembered so re-grabbing any
-                        # of them later is recognized. Empty identities are skipped.
-                        with _seen_lock:
-                            _seen_problems_by_file.setdefault(file_name, set()).add(identity)
-            except Exception as e:
-                print(t('error_handling_post', error=str(e)))
-                return
-            if not saved:
-                # A status_message flashes past while the browser has already
-                # been answered with 200 "ok": the click looked accepted and
-                # the samples were not on disk. notify_io_error names the
-                # file and the OS reason (it must run on the main thread).
-                payload = file_name
-
-                def _report_io_error():
-                    if not notify_io_error(payload):
-                        sublime.status_message(t('import_save_failed'))
-                sublime.set_timeout(_report_io_error, 0)
-                return
-            remember_limits(file_name, time_limit_ms, memory_limit_mb)
-            print('[Algorithm Competition Assistant] %s' % t('new_test_file_path', path=file_name))
-
-            count = len(incoming)
-            tl = time_limit_ms if time_limit_ms is not None else '-'
-            ml = memory_limit_mb if memory_limit_mb is not None else '-'
-
-            # 3. UI feedback + optional auto-run, back on the main thread.
-            # Auto-run only where it can mean something. `new_file` just
-            # created an empty problem file: there is no code to test yet,
-            # and a panel plus a compile for every click is memory spent on
-            # nothing. `current_file` fills the file being written, and
-            # running its samples right there is the point.
-            # The panel belongs to the file that was resolved above: the
-            # view the request arrived on may have been closed by
-            # auto-create, and running a command on a closed view raised.
-            def _ui():
-                if conflicts:
-                    sublime.status_message(t('answer_conflict_kept'))
-                if _target_mode() == _TARGET_CURRENT and _should_run(file_name):
-                    target.run_command('cph_view_tester', {
-                        'action': 'make_opd',
-                        'time_limit_ms': time_limit_ms,
-                        'memory_limit_mb': memory_limit_mb,
-                    })
-                # Naming the destination is the one thing the user could not
-                # tell: "已接收题目" alone does not say whether it landed in the
-                # file he was looking at or in a newly created one.
-                sublime.status_message(t('tests_received',
-                                         name=problem_name or '?',
-                                         count=count, time=tl, memory=ml,
-                                         file=os.path.basename(file_name)))
-            sublime.set_timeout(_ui, 0)
 
     return _CompanionHandler
 
