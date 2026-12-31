@@ -513,18 +513,28 @@ def test_p0_3_posix_group_escalation_and_grandchildren(pkg):
     tmp = tempfile.mkdtemp(prefix='cph-p0-tree-')
     try:
         # Child ignores SIGTERM -> kill_tree(grace=0.2) must escalate to SIGKILL.
+        # The child writes a marker AFTER installing SIG_IGN: without the
+        # handshake the parent's SIGTERM can land during interpreter startup
+        # (before the handler is installed) and kill it at once on a fast runner.
+        ready = os.path.join(tmp, 'sig_ign_ready')
         code = ('import signal, time\n'
                 'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
-                'time.sleep(30)\n')
+                'open(%r, "w").write("ready")\n'
+                'time.sleep(30)\n' % ready)
         proc = cp.popen([sys.executable, '-c', code], start_new_session=True,
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL)
+        ready_deadline = time.monotonic() + 5.0
+        while time.monotonic() < ready_deadline and not os.path.exists(ready):
+            time.sleep(0.005)
         t0 = time.monotonic()
         cp.kill_tree(proc, grace=0.2)
         elapsed = time.monotonic() - t0
         gone = cp.wait_proc(proc, timeout=2.0) is not None
+        ready_ok = os.path.exists(ready)
         check('P0-3: SIGTERM-ignoring process is escalated to SIGKILL within bound',
-              gone and 0.15 < elapsed < 3.0, 'gone=%s elapsed=%.3f' % (gone, elapsed))
+              ready_ok and gone and 0.15 < elapsed < 3.0,
+              'ready=%s gone=%s elapsed=%.3f' % (ready_ok, gone, elapsed))
 
         # Leader spawns a background grandchild holding the group; kill_tree
         # plus cleanup_session must take the whole session down.
