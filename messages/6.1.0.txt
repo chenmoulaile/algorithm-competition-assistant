@@ -1,0 +1,77 @@
+Algorithm Competition Assistant 6.1.0
+======================================
+
+A tighter panel and smarter build modes on top of the 6.0.0 rebuild.
+
+Interface
+---------
+
+* The problem limits are shown once at the top of the panel
+  (`TL 2000ms · ML 256MB`) instead of on every card. Cards keep only the
+  measured runtime and memory, which frees two padded columns per card and
+  keeps the whole row on one line in narrower panels.
+* Real-machine layout fixes: `test 1` no longer wraps at its space, the
+  `edit` / `run` / `detail` action chips are no longer pushed out of the
+  panel, the value columns line up vertically, and the auto-fit width
+  estimate counts the padded cells and each chip's real margins.
+* The first-difference hint on a WA card (`L1: 11 != 12`) is one unbreakable
+  block instead of leaving an orphaned `12`.
+* All 20 verdicts still have distinct non-color symbols in light, dark and
+  grayscale themes. The `classic` template is unchanged.
+
+Build modes
+-----------
+
+* `build_mode` gained `"auto"` and defaults to it. Normal runs stay in
+  Release (`-O2`, fastest and true timing). After a run of a file has a
+  Runtime Error, the NEXT run of that file switches to Debug (UBSan traps
+  and `-D_GLIBCXX_ASSERTIONS`) to catch out-of-bounds access, signed
+  overflow and assertion failures and name the crash line; a run without RE
+  switches back to Release. This works after both serial and parallel runs.
+* A manual `Ctrl+Alt+G` choice wins and is never overwritten by auto mode;
+  set `"release"` or `"debug"` to pin the mode. Switching shows a status bar
+  note.
+
+Judging and processes
+---------------------
+
+* Interactive: runtime is measured from the solution's start to its exit (a
+  slow interactor is not charged to it), the interactor's `quitf` message
+  reaches the result, and truncated output keeps draining so it is judged
+  OLE instead of TLE.
+* Stress testing checks MLE before an SPJ checker sees the output.
+* On Linux and macOS every kill path uses one implementation that only
+  signals the child's own process group (never the editor's), escalates
+  from SIGTERM to SIGKILL within a bounded grace period, cleans up leftover
+  grandchildren of the session, and reads exact peak RSS with `wait4`.
+* On Windows the per-spawn error mode is serialized across threads, so
+  concurrent spawns cannot leave Sublime's own error mode changed.
+* Parallel workers join their reader and feeder threads with a bound; a
+  thread that does not finish in time is treated as a timeout.
+
+Files and stability
+-------------------
+
+* Test data, history, IO, limits and stress sidecar files are written
+  atomically as UTF-8 without a BOM and BOM-prefixed files still load; a
+  non-UTF-8 file gets a readable message and is not deleted.
+* A corrupt JSON file is backed up before the error is reported, and the
+  panel shows the load failure instead of running the program on an empty
+  input.
+* A non-UTF-8 template shows a readable message and is skipped instead of
+  inserting garbled text.
+* Statistics use their own save lock, the escape cache stores the original
+  string with its hash, and shared build-mode/view state is locked.
+
+Performance and portability
+---------------------------
+
+* PCH works with GCC `.gch` and Clang `.pch` (`-include-pch`); toolchains
+  without `<bits/stdc++.h>` (macOS Apple Clang with libc++) precompile a
+  portable set of standard headers instead.
+* Real 100-test panel (`ScreenShots/modern-100.png`): aligned value columns
+  and one-line cards.
+* `tests/check_perf.py` keeps all 15 performance regression sections green.
+
+Regression tests: 1388 checks (1390 on POSIX), 0 failures. CI covers
+ubuntu-24.04 Python 3.9 / 3.12 / 3.14, Windows 3.12 and macOS 3.12.

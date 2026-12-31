@@ -2,7 +2,7 @@
 
 Repository: https://github.com/chenmoulaile/algorithm-competition-assistant
 Channel entry: `repository/a.json`
-Submitted at: v2.4.11. Current version: v6.0.0.
+Submitted at: v2.4.11. Current version: v6.1.0.
 
 This file records what a reviewer needs to know about the package layout, what has been
 checked against the review guidelines, and how a release is published. User-facing changes
@@ -148,7 +148,7 @@ The order matters:
    `messages.json`. `tests/check_messages.py` fails if the three disagree.
 2. Commit and push.
 3. Tag the commit and push the tag: `git tag vX.Y.Z <sha> && git push origin vX.Y.Z`, or
-   `gh release create`. The tag must parse as a version, for example `v6.0.0`.
+   `gh release create`. The tag must parse as a version, for example `v6.1.0`.
 
 packagecontrol.io needs one crawl before the channel lists the version (the "Last Seen" field
 on the package page is that crawl). After that, users get it through

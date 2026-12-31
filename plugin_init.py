@@ -4,7 +4,7 @@ import os
 import sublime
 
 # Kept in sync with messages.json by tests/check_messages.py.
-VERSION = '6.0.0'
+VERSION = '6.1.0'
 
 #: plugin_unloaded() runs before Sublime drops the module, but the
 #: deferred _init() below can still be queued on the main thread when a
