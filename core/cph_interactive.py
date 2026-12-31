@@ -621,7 +621,8 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 			if proc is None:
 				continue
 			try:
-				if isinstance(proc, subprocess.Popen):
+				from . import cph_proc
+				if cph_proc.is_popen(proc):
 					_reap(proc)
 				else:
 					if proc.is_stopped() is None:

@@ -33,6 +33,15 @@ _HIDE_WER_MODE = (_SEM_FAILCRITICALERRORS | _SEM_NOGPFAULTERRORBOX
 _ERROR_MODE_LOCK = threading.RLock()
 _FALLBACK = object()
 
+# Captured at import time: tests may temporarily swap subprocess.Popen for a
+# counting wrapper, and isinstance() needs the real class, not the wrapper.
+_REAL_POPEN = subprocess.Popen if isinstance(subprocess.Popen, type) else None
+
+
+def is_popen(proc):
+    """True when proc is a real subprocess.Popen instance."""
+    return _REAL_POPEN is not None and isinstance(proc, _REAL_POPEN)
+
 
 def _is_windows():
     """Real OS check (indirect so cross-platform unit tests can stub it)."""
@@ -164,7 +173,7 @@ def poll_proc(proc):
     """
     if proc is None:
         return None
-    if (os.name != 'nt' and isinstance(proc, subprocess.Popen)
+    if (os.name != 'nt' and is_popen(proc)
             and getattr(proc, 'returncode', None) is None
             and hasattr(os, 'wait4')):
         lock = getattr(proc, '_waitpid_lock', None)
