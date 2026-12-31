@@ -1,38 +1,56 @@
-"""Process-lifecycle helpers shared by every runner.
+"""Algorithm Competition Assistant - unified child process lifecycle.
 
-The plugin starts child processes from six places (run, compile, checker,
-interactor, gdb replay, doctor probes, stress). The Windows error-mode
-handling and the "hide the console" startup info used to be copy-pasted into
-each of them, and two of those copies forgot the WER suppression below.
-Keeping them here makes the guarantee one place deep.
+One place for:
+* hidden console startup info on Windows;
+* per-spawn Windows error mode (no WER crash dialog), serialized across threads
+  because SetErrorMode() is process-wide, and always restored afterwards;
+* poll() guards before any kill and safe process-group cleanup on POSIX (never
+  signal the plugin host's own process group);
+* exact per-child peak RSS on POSIX via wait4(2) rusage, plus OS peak polling on
+  Windows, without fighting Popen.wait()/poll().
+
+Pure standard library, Python 3.8 and 3.14 compatible. Every OS-level branch uses
+``os.name`` / ``sys.platform``, never ``sublime.platform()`` (tests fake the latter).
 """
 
 import os
+import signal
 import subprocess
+import sys
+import threading
+import time
+from contextlib import nullcontext
 
-
-#: SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX
-#: Without this a crashing child (access violation, divide by zero, abort)
-#: pops a WER dialog and Windows keeps it alive ~4-5s before reaping it, so a
-#: real RE was reported as TLE. The mode is per-process, so it is restored
-#: right after Popen: only the spawn inherits it, Sublime itself does not keep
-#: the flag.
 _SEM_FAILCRITICALERRORS = 0x0001
 _SEM_NOGPFAULTERRORBOX = 0x0002
 _SEM_NOOPENFILEERRORBOX = 0x8000
 _HIDE_WER_MODE = (_SEM_FAILCRITICALERRORS | _SEM_NOGPFAULTERRORBOX
                   | _SEM_NOOPENFILEERRORBOX)
 
-#: Use SetErrorMode only. SetThreadErrorMode would also stop the *debugger*,
-#: which is exactly what a Sublime plugin host running selectable code is
-#: not allowed to change for the whole thread; SetErrorMode is the documented
-#: process-default for children and is restored immediately after Popen.
+# SetErrorMode is process-wide on Windows: without serializing the whole
+# SetErrorMode -> Popen -> restore window, two concurrent spawns can restore the
+# wrong value and leave Sublime's own error mode changed for the whole session.
+_ERROR_MODE_LOCK = threading.RLock()
+_FALLBACK = object()
 
+
+def _is_windows():
+    """Real OS check (indirect so cross-platform unit tests can stub it)."""
+    return os.name == 'nt'
+
+
+def sublime_platform():
+    """The platform tag, kept for callers that only want a label."""
+    try:
+        import sublime
+        return sublime.platform()
+    except Exception:
+        return 'windows' if os.name == 'nt' else ('osx' if sys.platform == 'darwin' else 'linux')
 
 
 def hidden_startupinfo():
     """STARTUPINFO that keeps helper consoles from flashing on Windows."""
-    if sublime_platform() != 'windows':
+    if os.name != 'nt':
         return None
     try:
         si = subprocess.STARTUPINFO()
@@ -42,109 +60,305 @@ def hidden_startupinfo():
         return None
 
 
-def sublime_platform():
-    """The platform tag, without importing sublime at module load."""
-    try:
-        import sublime
-        return sublime.platform()
-    except Exception:
-        return 'windows' if os.name == 'nt' else ('osx' if os.name == 'posix' else os.name)
+def _set_error_mode(mode):
+    """Call kernel32.SetErrorMode (separate function so tests can stub it)."""
+    import ctypes
+    return ctypes.windll.kernel32.SetErrorMode(mode)
 
 
 class ChildErrorMode(object):
-    """Context manager: child processes started inside inherit no WER dialog.
+    """Context manager: children spawned inside inherit no WER dialog mode.
 
-    Use it around Popen (and nothing else):
-
-        with ChildErrorMode():
-            proc = subprocess.Popen(...)
-
-    On POSIX it is a no-op; on Windows it saves the host's error mode, sets
-    the no-dialog bits, and restores the saved value on exit, so Sublime's
-    own error mode is unchanged outside the spawn.
+    On Windows a re-entrant process-wide lock covers save -> set -> Popen ->
+    restore, so concurrent worker threads cannot interleave restores or leave
+    Sublime's own error mode set to _HIDE_WER_MODE. POSIX is a no-op.
     """
 
-    __slots__ = ('_old', '_active')
+    __slots__ = ('_old', '_active', '_locked')
 
     def __init__(self):
         self._old = None
         self._active = False
+        self._locked = False
 
     def __enter__(self):
-        if os.name != 'nt':
+        if not _is_windows():
             return self
+        _ERROR_MODE_LOCK.acquire()
+        self._locked = True
         try:
-            import ctypes
-            kernel32 = ctypes.windll.kernel32
-            old = kernel32.SetErrorMode(_HIDE_WER_MODE)
-            # SetErrorMode returns the previous mode.
-            self._old = old
+            self._old = _set_error_mode(_HIDE_WER_MODE)
             self._active = True
         except Exception:
             self._active = False
+            self._locked = False
+            _ERROR_MODE_LOCK.release()
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        if self._active and self._old is not None:
+        if self._locked:
             try:
-                import ctypes
-                ctypes.windll.kernel32.SetErrorMode(self._old)
+                if self._active and self._old is not None:
+                    _set_error_mode(self._old)
             except Exception:
                 pass
-        self._active = False
+            finally:
+                self._active = False
+                self._locked = False
+                _ERROR_MODE_LOCK.release()
         return False
 
 
 def popen(args, **kwargs):
-    """subprocess.Popen with the no-WER error mode applied around the spawn.
+    """subprocess.Popen with hidden console and no-WER error mode.
 
-    Every process the plugin launches should go through this (or
-    ChildErrorMode) so a crashing child is reaped at once and never blocks
-    on Windows Error Reporting. startupinfo is always filled in (hidden
-    console on Windows, None elsewhere), so a caller cannot forget it.
+    Also records the child's own POSIX process-group id when the caller asked
+    for ``start_new_session=True``: that id stays safe to clean up even after
+    the session leader itself exits and its PID is reused.
     """
-    kwargs.setdefault('startupinfo', hidden_startupinfo())
+    startupinfo = kwargs.pop('startupinfo', None) or hidden_startupinfo()
+    own_session = bool(kwargs.get('start_new_session')) and os.name != 'nt'
     with ChildErrorMode():
-        return subprocess.Popen(args, startupinfo=kwargs.pop('startupinfo'), **kwargs)
+        proc = subprocess.Popen(args, startupinfo=startupinfo, **kwargs)
+    if own_session:
+        try:
+            proc._cph_own_pgid = proc.pid
+            proc._cph_pgid = proc.pid
+        except Exception:
+            pass
+    return proc
 
 
-def kill_tree(proc):
-    """Kill a process and its whole tree, bounded and never raising.
+def _status_to_exitcode(status):
+    """Shell-style exit code from a wait(2) status (works on Python 3.8)."""
+    if os.WIFSIGNALED(status):
+        return -os.WTERMSIG(status)
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    return status
 
-    With the poll guard from P0-3: a pid that has already exited must never
-    be handed to taskkill/killpg (PID reuse would hit an unrelated process).
+
+def _wait4_once(proc):
+    try:
+        pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+    except (ChildProcessError, OSError, AttributeError):
+        return _FALLBACK
+    if pid == 0:
+        return None
+    try:
+        proc.returncode = _status_to_exitcode(status)
+    except Exception:
+        return _FALLBACK
+    rss = getattr(usage, 'ru_maxrss', 0) or 0
+    # Linux reports ru_maxrss in KiB, macOS in bytes.
+    proc._cph_peak_rss_bytes = int(rss if sys.platform == 'darwin' else rss * 1024)
+    return proc.returncode
+
+
+def poll_proc(proc):
+    """Reap-aware poll: like proc.poll(), and on POSIX captures rusage peak RSS.
+
+    Uses os.wait4(WNOHANG) under Popen's own _waitpid_lock, then records
+    ``proc.returncode`` so subsequent Popen.wait()/poll() calls return it
+    without waiting again. Never deadlocks with a concurrent Popen.wait().
+    """
+    if proc is None:
+        return None
+    if (os.name != 'nt' and isinstance(proc, subprocess.Popen)
+            and getattr(proc, 'returncode', None) is None
+            and hasattr(os, 'wait4')):
+        lock = getattr(proc, '_waitpid_lock', None)
+        ctx = lock if lock is not None else nullcontext()
+        with ctx:
+            if getattr(proc, 'returncode', None) is not None:
+                return proc.returncode
+            result = _wait4_once(proc)
+        if result is not _FALLBACK:
+            return result
+    try:
+        return proc.poll()
+    except Exception:
+        return getattr(proc, 'returncode', None)
+
+
+def wait_proc(proc, timeout=None):
+    """Wait until proc exits or timeout seconds pass; return exit code or None."""
+    if proc is None:
+        return None
+    deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+    while True:
+        rc = poll_proc(proc)
+        if rc is not None:
+            return rc
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            return None
+        delay = 0.005
+        if deadline is not None:
+            delay = min(delay, max(0.0, deadline - now))
+        time.sleep(max(0.001, delay))
+
+
+def peak_rss_bytes(proc):
+    """Exact per-child peak RSS captured by wait4 on POSIX (0 when unknown)."""
+    try:
+        return int(getattr(proc, '_cph_peak_rss_bytes', 0) or 0)
+    except Exception:
+        return 0
+
+
+def _host_pgid():
+    try:
+        return os.getpgrp()
+    except Exception:
+        return -1
+
+
+def _valid_group(pgid):
+    return bool(isinstance(pgid, int) and pgid > 1 and pgid != _host_pgid())
+
+
+def _safe_pgid(proc):
+    """A POSIX process group safe to signal, or None.
+
+    Either the recorded own-session group of this child, or a live group whose
+    leader really is this child (pgid == pid). Never the plugin host's group.
+    """
+    if os.name == 'nt' or proc is None:
+        return None
+    recorded = getattr(proc, '_cph_own_pgid', None)
+    if _valid_group(recorded):
+        return recorded
+    pid = getattr(proc, 'pid', None)
+    if not pid:
+        return None
+    try:
+        pgid = os.getpgid(pid)
+    except Exception:
+        return None
+    return pgid if (pgid == pid and _valid_group(pgid)) else None
+
+
+def _group_exists(pgid):
+    if not _valid_group(pgid):
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _signal_group(pgid, sig):
+    """Signal pgid only after verifying it is not our own/host group."""
+    if not _valid_group(pgid):
+        return False
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except Exception:
+        return False
+
+
+def cleanup_session(proc):
+    """Kill leftover members of a child's own recorded POSIX session group.
+
+    Safe after the leader exited (grandchildren can hold stdout open); never
+    touches a process that was not spawned with start_new_session=True here.
+    """
+    if os.name == 'nt' or proc is None:
+        return
+    pgid = getattr(proc, '_cph_own_pgid', None)
+    if _valid_group(pgid):
+        _signal_group(pgid, signal.SIGKILL)
+
+
+def _win_taskkill(proc):
+    pid = getattr(proc, 'pid', None)
+    if not pid:
+        return False
+    killer = None
+    try:
+        with ChildErrorMode():
+            killer = subprocess.Popen(
+                ['taskkill', '/F', '/T', '/PID', str(pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                startupinfo=hidden_startupinfo())
+        try:
+            return killer.wait(timeout=3) == 0
+        except subprocess.TimeoutExpired:
+            try:
+                killer.kill()
+            except Exception:
+                pass
+            return False
+    except Exception:
+        return False
+
+
+def _reap_wait(proc, timeout=2.0):
+    try:
+        if os.name != 'nt':
+            # Reap leader if still alive; grandchildren are not our children.
+            wait_proc(proc, timeout)
+        else:
+            proc.wait(timeout=timeout)
+    except Exception:
+        pass
+
+
+def kill_tree(proc, grace=0.0):
+    """Kill a live process and its tree/group, bounded and never raising.
+
+    Guarded by poll() first so an already-exited PID is never handed to
+    taskkill/kill (PID reuse). ``grace`` > 0 sends SIGTERM on POSIX first and
+    escalates to SIGKILL if the group or process ignores it; the recorded group
+    id is used for group signals so a leader exiting mid-grace cannot turn the
+    kill into a no-op or a host-group kill. On Windows taskkill failure always
+    falls back to proc.kill().
     """
     if proc is None:
         return
     try:
-        if proc.poll() is not None:
+        if poll_proc(proc) is not None:
             return
     except Exception:
         pass
-    pid = getattr(proc, 'pid', None)
     if os.name == 'nt':
-        if pid:
+        _win_taskkill(proc)
+        if poll_proc(proc) is None:
             try:
-                with ChildErrorMode():
-                    subprocess.Popen(
-                        ['taskkill', '/F', '/T', '/PID', str(pid)],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        startupinfo=hidden_startupinfo()).wait(timeout=3)  # noqa: startupinfo
-                return
+                proc.kill()
             except Exception:
                 pass
-    else:
-        try:
-            import signal
-            pgid = os.getpgid(pid)
-            # Only take the group down when the child leads it; otherwise the
-            # group is the plugin host and killpg would kill Sublime itself.
-            if pgid == pid:
-                os.killpg(pgid, signal.SIGKILL)
+        _reap_wait(proc, 2.0)
+        return
+
+    pgid = _safe_pgid(proc)
+    if grace and grace > 0:
+        signaled = _signal_group(pgid, signal.SIGTERM) if pgid else False
+        if not signaled and poll_proc(proc) is None:
+            try:
+                os.kill(proc.pid, signal.SIGTERM)
+            except Exception:
+                pass
+        deadline = time.monotonic() + float(grace)
+        while time.monotonic() < deadline:
+            leader_gone = poll_proc(proc) is not None
+            group_gone = (not _group_exists(pgid)) if pgid else leader_gone
+            if leader_gone and group_gone:
                 return
+            time.sleep(0.02)
+    _signal_group(pgid, signal.SIGKILL) if pgid else False
+    if poll_proc(proc) is None:
+        try:
+            proc.kill()
         except Exception:
             pass
-    try:
-        proc.kill()
-    except Exception:
-        pass
+    # Any surviving grandchild in our own recorded session must not survive.
+    cleanup_session(proc)
+    _reap_wait(proc, 2.0)

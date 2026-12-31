@@ -317,7 +317,84 @@ PCH 可选开关 → 面板增量重建 + HTML 缓存 → 判定一次分词 →
 
 **验收要求**：`tests/check_perf.py` 必须为上表每一项提供回归；P0 两项必须有实测数字（编译耗时、100 点面板刷新耗时）。
 
-### 8.5 当前测试状态
+### 8.5 当前测试状态（历史评审快照）
+
+> 注：本节记录的是 2026-12-26 评审当时的状态，不是当前状态。当前收口结果见文末附录 A。
 
 `python tests/run_tests.py` → 1260 项，**1 失败**（即 8.2 的 `looks_like_crash`）。
 美术相关的新增断言（不使用不支持的 CSS、每个判定都有非颜色线索、主题切换、模板无死参数）全部通过。
+
+---
+
+## 附录 A：实施收口与验证记录（v6.0.0 工作流修复轮）
+
+本轮目标是让 `tests` 工作流在远端真实全绿，并把规范中「文档声称完成、代码或真机未闭环」的项做实；
+不 bump 版本（`VERSION` 保持 `'6.0.0'`）、不新建 tag、不改 GitHub Release。
+
+### A.1 原 CI 失败根因与修复
+
+1. **Linux `test_p0.py` 报 `FileNotFoundError: 'crash.exe'`**：测试硬编码 Windows 可执行名与
+   `<bits/stdc++.h>`，且裸文件名不经 `./` 查找。已改为跨平台 `<iostream>` 源码、POSIX 无后缀
+   可执行文件，并在 `ProcessManager.run_file` 统一 `_absolutize_exe`（跨平台）。
+2. **macOS `<bits/stdc++.h>` 不存在**：Apple Clang + libc++ 不带该 GCC 扩展头。
+   `core/cph_pch.py` 先用预处理器探测 `<bits/stdc++.h>`，不可用时回退 `PORTABLE_HEADER_TEXT`
+   纯标准头集合；Clang 产物为 `<hdr>.pch`，用 `-include-pch` 显式加载（GCC 仍为 `.gch` + `-include`）。
+   `tests/check_perf.py` 对普通编译与 PCH 编译都断言 `returncode == 0`，并用零 `#include` 源码 +
+   `-H -Winvalid-pch`（GCC 检查 `! ...gch` 标记）证明 PCH 真被加载，PCH 耗时不低于普通编译即失败。
+3. **tag `v6.0.0` 运行变灰 cancelled**：原 `concurrency.group` 为 `tests-${{ github.sha }}` 且
+   `cancel-in-progress: true`，同 SHA 的 tag push 与 main push 互相取消。已改为
+   `tests-${{ github.ref }}`：同一分支新提交取消旧运行，不同 ref（分支与 tag）互不取消。
+4. **Python 宿主语法门禁漏报**：`ast.parse` 不做符号表检查，漏掉过函数外 `return`。
+   `tests/check_py38.py` 现同时跑 `ast.parse(..., feature_version=(3, 8))` 与
+   `compile(src, path, 'exec')`。
+
+### A.2 规范补齐与行为验证要点
+
+- **P0-1 ~ P0-7 闭环**：0 测试自动首跑关闭 stdin 按纯 TL 在 `TL+1s` 内终态（手动新建空白点保留粘贴宽限
+  与独立兜底上限）；看门狗在时钟缺失时立即告警并杀进程、杀失败后 0.4s 有界重试不弃守；`SetErrorMode`
+  用进程级 `RLock` 包住保存/设置/Popen/恢复；所有杀进程入口统一委托 `cph_proc.kill_tree`，POSIX
+  只允许向非宿主进程组发信号并用 `start_new_session` 记录 `_cph_own_pgid` 清理同 session 残留孙进程；
+  峰值内存 POSIX 用 `wait4` 的 `ru_maxrss`（Linux KiB / macOS bytes），Windows 继续用
+  `PeakWorkingSetSize`；sidecar（`.limits/.io/.stress/.std/.hist`）全部走 `core/cph_store.py` 原子
+  UTF-8 写入与 BOM 容错读取，非 UTF-8 弹窗报错不删原文件，损坏 JSON 先 `preserve_corrupt` 备份原字节，
+  面板显示加载错误且不拿空输入启动程序；模板读取失败/非 UTF-8 弹可读提示且不插乱码。
+- **交互与对拍口径**：交互 `runtime` 从选手进程 spawn 起算到观测退出（不含慢 interactor 与泵 join），
+  客观判定复用 `cph_judge.judge_interactive`（协议 stdout 含崩溃词不误判 RE，NTSTATUS 判 RE，
+  OLE 由截断触发）；修复 `result['message']` 拿长名 `'wrong_answer'` 比短名 `'WA'` 导致 `quitf`
+  丢失的 bug；输出截断后继续抽干管道避免 OLE 变 TLE；对拍在 SPJ checker 之前也检查 MLE。
+- **并发与增量刷新**：`LockedDict`/`LockedSet` 提供 `transaction()` 临界区；stats 保存用独立
+  `_save_lock`，calibrate 机器系数原子写；`cph_state._temp_dirs` 纳入 `_lock`；`cph_checker`、
+  `cph_interactive` 构建缓存加锁；`escape_html` 缓存以 `(len(s), hash(s))` 存 `(s, out)` 防碰撞串号。
+  面板 `update_configs` 按槽位映射增量更新 `only_ids` 对应的 `PhantomSet`（`perf_panel.py` 在
+  已渲染 100 卡的真实面板上测增量）。
+- **拆模块目标**：新增规范 5.1 的 `core/cph_store.py` 与 `core/cph_run_spec.py`；各拆分模块清理
+  未被使用且不被外部引用的顶层导入（用 AST 核对引用，不靠文本 grep）。
+
+### A.3 规范内部冲突与 minihtml 真机限制的取舍
+
+1. **`cursor: pointer` 与 `text-decoration: none`（8.3 vs 4.x 芯片描述）**：minihtml 会丢弃含
+   `text-decoration` 的整条 CSS 规则，也不支持 CSS `cursor`。因此 modern/rail 样式表不写这两条，
+   指针形状由 `<a href="...">` 原生提供；`classic` 模板与样式按 8.1「逐字节保留」完全未改。
+2. **`package-metadata.json`（5.x 打包 vs PC 惯例）**：仓库中不跟踪该文件；由 `tools/package.py`
+   在打包时写入 `.sublime-package` zip（与 Package Control 安装时写入一致）。
+3. **详情页顶部空行数（4.x 视觉留白 vs `LAYOUT_BLOCK` 几何）**：`LAYOUT_BLOCK` phantom 画在锚点行
+   下方，不同 phantom 不能共用锚点行；将 jump 合并进 header phantom（`_header_phantom(header, jump)`）
+   后，顶部只需 2 个空锚点行。
+4. **芯片不用 `display: inline-block`（4.x 芯片造型 vs minihtml 布局）**：真机截图证明 minihtml 的
+   `inline-block` 按 min-content 宽度收缩，会把 `test 3` 从空格处折行并把动作芯片挤出可视区。因此
+   modern/rail 芯片保持普通内联流（圆角底色 `border-radius` + 内边距仍生效），身份用
+   `{test_label}&nbsp;{test_id}` 防拆词，动作 `<a>` 之间留普通空格作为换行点。真机验证截图见
+   `ScreenShots/modern-light.png`、`modern-dark.png`、`modern-grayscale.png`（已入库，
+   `.gitattributes` 标 `export-ignore` 不进发布包），亮/暗/灰度下 `✓`/`✗` 等非颜色符号均可区分。
+5. **`ole_size` 触发条件**：生产路径的 OLE 由输出截断触发（`output_capped`），不另设独立字节阈值
+   绕过截断口径。
+
+### A.4 当前验证口径
+
+- 本地（Windows，Python 3.13 跑测试）：`tests/run_tests.py` 1379 项 0 失败（POSIX 多 2 项进程组检查
+  为 1381 项）；`tests/test_p0.py` 与 `tests/test_judge_consistency.py` 亦可独立运行；
+  `tests/check_perf.py`、`tests/check_py38.py`、`tests/check_messages.py`、
+  `tests/check_import_dir.py`、`python -m compileall -q .` 全部通过。
+- 远端权威判据：以 push 后 GitHub Actions `tests` 工作流 5 个矩阵 job
+  （ubuntu-24.04 Python 3.9 / 3.12 / 3.14、windows-latest 3.12、macos-latest 3.12）全部
+  `success` 为准，不以本机结果替代 CI 结论。

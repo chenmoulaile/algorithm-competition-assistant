@@ -1,114 +1,109 @@
-/* Algorithm Competition Assistant - panel styles (new theme).
+/* Algorithm Competition Assistant - modern / rail panel styles.
+
+ * panel_theme = "classic" uses Highlight/classic/ (untouched original CSS).
  *
- * panel_theme = "classic" uses Highlight/classic/ instead (the original
- * look, untouched); this file is the new theme.
- *
- * Two hard rules learned the hard way:
- *
- * 1. NO text-decoration anywhere. Every rule that carried one was dropped
- *    by minihtml - silently - and the chips fell back to default link
- *    styling (blue, underlined, view font). That is what the first build
- *    looked like.
- * 2. NO font-size / font-family. The panel inherits the user's Sublime font
- *    like the rest of the editor; hardcoding 11px / monospace made the cards
- *    a different typeface from the buffer they sit in.
- *
- * Everything newer than the original stylesheet's proven constructs lives in
- * its own block section (the separator is the literal marker used by
- * Highlight/test_interface.py - never write it inside a comment, it would
- * split the sheet in the middle of this paragraph): minihtml drops a WHOLE
- * stylesheet when it meets something it cannot parse, and one <style> per
- * block keeps that damage contained.
+ * Hard rules for Sublime minihtml (see docs/REFACTOR_SPEC.md section 8.3):
+ * - no link decoration overrides (minihtml drops whole rules carrying them)
+ * - no font-size / font-family (panel inherits the user's view font)
+ * - no opacity / word-break / cursor / margin-left:auto / line-height:none
+ * - new or risky syntax goes in its own block below the separator marker so
+ *   a block minihtml cannot parse never takes down the base card layout.
  */
 
 /*@block*/
-.panel { padding: 2px 0px; margin: 0px; }
+.panel { padding: 4px 0px; margin: 0px; }
 
-.test { color: color(var(--foreground)); background-color: color(var(--foreground) alpha(0.10)); padding: 4px 8px; margin-right: 4px; }
+.test { color: color(var(--foreground)); background-color: color(var(--foreground) alpha(0.10)); padding: 4px 8px; margin-right: 8px; }
 
-.config { background-color: transparent; padding: 0px; margin: 0px; }
+.config { background-color: transparent; padding: 4px 8px; margin-right: 4px; }
 
-.config-run, .config-action, .config-detail, .config-next { color: color(var(--foreground)); background-color: color(var(--foreground) alpha(0.18)); padding: 4px 8px; margin-right: 4px; }
+.config-run, .config-action, .config-detail, .config-next { color: color(var(--foreground)); background-color: color(var(--foreground) alpha(0.12)); padding: 4px 8px; margin-right: 4px; }
 
-.config-stop, .config-jump { color: color(var(--foreground)); background-color: color(var(--redish) alpha(0.30)); padding: 4px 8px; margin-right: 4px; }
+.config-stop, .config-jump { color: var(--redish); background-color: color(var(--redish) alpha(0.20)); padding: 4px 8px; margin-right: 4px; }
 
 .test-accept { background-color: color(var(--greenish) alpha(0.20)); }
+.test-decline { background-color: color(var(--redish) alpha(0.20)); }
 
-.test-decline { background-color: color(var(--redish) alpha(0.30)); }
-
-.runtime-info { color: color(var(--foreground)); font-style: normal; padding: 4px 6px; }
-
-.memory-info { color: color(var(--foreground) alpha(0.62)); font-style: normal; padding: 4px 6px; }
+.runtime-info { color: color(var(--foreground)); font-style: normal; }
+.memory-info { color: color(var(--foreground) alpha(0.75)); font-style: normal; }
 
 .verdict-badge { padding: 2px 6px; margin-right: 6px; font-weight: bold; }
 
-.verdict-AC { background-color: color(var(--greenish) alpha(0.40)); color: var(--greenish); }
-.verdict-WA, .verdict-RE, .verdict-RF, .verdict-SE, .verdict-RJ { background-color: color(var(--redish) alpha(0.40)); color: var(--redish); }
-.verdict-TLE, .verdict-MLE, .verdict-OLE, .verdict-CE, .verdict-PC, .verdict-PE { background-color: color(var(--yellowish) alpha(0.40)); color: var(--yellowish); }
-.verdict-WT, .verdict-CP, .verdict-CPD, .verdict-JG, .verdict-JGD, .verdict-CMP { background-color: color(var(--bluish) alpha(0.30)); color: var(--bluish); }
-.verdict-UKE, .verdict-SK { background-color: color(var(--foreground) alpha(0.20)); color: color(var(--foreground) alpha(0.80)); }
+.verdict-AC { background-color: color(var(--greenish) alpha(0.18)); color: var(--greenish); }
+.verdict-WA, .verdict-RE, .verdict-RF, .verdict-SE, .verdict-RJ { background-color: color(var(--redish) alpha(0.18)); color: var(--redish); }
+.verdict-TLE, .verdict-MLE, .verdict-OLE, .verdict-CE, .verdict-PC, .verdict-PE { background-color: color(var(--yellowish) alpha(0.22)); color: var(--yellowish); }
+.verdict-WT, .verdict-CP, .verdict-CPD, .verdict-JG, .verdict-JGD, .verdict-CMP { background-color: color(var(--bluish) alpha(0.18)); color: var(--bluish); }
+.verdict-UKE, .verdict-SK { background-color: color(var(--foreground) alpha(0.12)); color: color(var(--foreground) alpha(0.85)); }
 
-.test-compiling { background-color: color(var(--bluish) alpha(0.30)); padding: 4px 8px; }
-.test-compiling-error { background-color: color(var(--redish) alpha(0.30)); }
-.test-compiling-warning { background-color: color(var(--yellowish) alpha(0.30)); }
+.test-compiling { background-color: color(var(--bluish) alpha(0.25)); padding: 4px 8px; }
+.test-compiling-error { background-color: color(var(--redish) alpha(0.25)); }
+.test-compiling-warning { background-color: color(var(--yellowish) alpha(0.25)); }
 
 .summary { padding: 6px 0px; }
 .summary-pass { color: var(--greenish); font-weight: bold; }
 .summary-fail { color: var(--redish); font-weight: bold; }
-.summary-rest { color: color(var(--foreground) alpha(0.62)); }
+.summary-rest { color: color(var(--foreground) alpha(0.65)); }
 .summary-link { color: var(--bluish); }
 
 .compile-error-label { color: var(--redish); font-weight: bold; }
 
-.testcase-panel { background-color: color(var(--foreground) alpha(0.15)); padding: 4px 6px; }
-.testcase-header { margin-bottom: 2px; }
-.testcase-section, .testcase-section-stderr { margin-top: 3px; }
-.testcase-section-title { color: color(var(--foreground) alpha(0.70)); font-weight: bold; }
-.testcase-io { white-space: pre-wrap; background-color: color(var(--background) alpha(0.40)); padding: 2px 4px; }
-.testcase-note { color: color(var(--foreground) alpha(0.62)); margin-top: 6px; padding: 4px 0px; }
+.testcase-panel { background-color: color(var(--foreground) alpha(0.12)); padding: 8px; }
+.testcase-header { margin-bottom: 8px; }
+.testcase-section, .testcase-section-stderr { margin-top: 8px; }
+.testcase-section-title { color: color(var(--foreground) alpha(0.75)); font-weight: bold; }
+.testcase-io { white-space: pre-wrap; background-color: color(var(--background) alpha(0.40)); padding: 4px 6px; }
+.testcase-note { color: color(var(--foreground) alpha(0.65)); margin-top: 8px; padding: 4px 0px; }
 
 .edit-hint { color: color(var(--foreground) alpha(0.60)); padding: 4px 6px; }
 
-.diag-list { margin-top: 2px; }
+.diag-list { margin-top: 4px; }
 .diag { color: var(--bluish); }
 .diag-error, .diag-fatal-error { color: var(--redish); }
 .diag-warning { color: var(--yellowish); }
 .diag-note { color: color(var(--foreground) alpha(0.70)); }
 .diag-msg { color: color(var(--foreground) alpha(0.75)); padding-left: 6px; }
 
-.test-accept-chip { background-color: color(var(--greenish) alpha(0.30)); }
-.test-decline-chip { background-color: color(var(--redish) alpha(0.30)); }
+.test-accept-chip { background-color: color(var(--greenish) alpha(0.25)); }
+.test-decline-chip { background-color: color(var(--redish) alpha(0.25)); }
 
 /*@block*/
-/* Rounded corners and a real hit area. Both are used by Sublime's own
- * Default package (symbol.py, show_scope_name.py) and by LSP. */
-.test, .config-run, .config-action, .config-detail, .config-next, .config-stop, .config-jump, .verdict-badge, .runtime-info, .memory-info { display: inline-block; border-radius: 3px; }
+/* Chips stay normal inline elements: minihtml's inline-block sizing shrinks
+ * to min-content width and wraps 'test 3' mid-identity / pushes actions off. */
+.test, .config, .config-run, .config-action, .config-detail, .config-next, .config-stop, .config-jump, .verdict-badge, .runtime-info, .memory-info, .metric-value, .metric-limit { border-radius: 3px; }
+.panel, .testcase-panel, .card-head { border-radius: 4px; }
 
 /*@block*/
-/* Light schemes: the same alpha that reads as a soft tint on a dark
- * background reads as a grey smudge on a white one. The class is the one
- * minihtml puts on <html> itself. */
+/* Metric columns: fixed character cells come from the renderer (real NBSP);
+ * padding here is small and uniform on every metric span. */
+.metric-value { padding: 4px 1px; }
+.metric-limit { padding: 4px 1px; }
+.close-wrap { text-align: right; }
+.diff-hint { padding: 4px 2px; }
+
+/*@block*/
+/* Detail block card separator and card margin (spec 4.2). */
+.card-head { margin-bottom: 6px; border-bottom: 1px solid color(var(--foreground) alpha(0.18)); }
+
+/*@block*/
+/* Single base stylesheet with explicit html.light and html.dark branches. */
+html.dark .config-run, html.dark .config-action, html.dark .config-detail, html.dark .config-next { background-color: color(var(--foreground) alpha(0.12)); }
+html.light .config-run, html.light .config-action, html.light .config-detail, html.light .config-next { background-color: color(var(--foreground) alpha(0.10)); }
 html.light .test { background-color: color(var(--foreground) alpha(0.07)); }
-html.light .config-run, html.light .config-action, html.light .config-detail, html.light .config-next { background-color: color(var(--foreground) alpha(0.13)); }
 
 /*@block*/
-/* Badge text pushed to a contrast-safe version of its own hue. Isolated: if
- * min-contrast() ever fails to parse, the badges keep the plain colours from
- * block 1 instead of losing the whole theme. */
-.verdict-AC { color: color(var(--greenish) min-contrast(var(--background) 3.0)); }
-.verdict-WA, .verdict-RE, .verdict-RF, .verdict-SE, .verdict-RJ { color: color(var(--redish) min-contrast(var(--background) 3.0)); }
-.verdict-TLE, .verdict-MLE, .verdict-OLE, .verdict-CE, .verdict-PC, .verdict-PE { color: color(var(--yellowish) min-contrast(var(--background) 3.0)); }
-.verdict-WT, .verdict-CP, .verdict-CPD, .verdict-JG, .verdict-JGD, .verdict-CMP { color: color(var(--bluish) min-contrast(var(--background) 3.0)); }
+/* WCAG-AA contrast target (>= 4.5:1) for badge foregrounds. */
+.verdict-AC { color: color(var(--greenish) min-contrast(var(--background) 4.5)); }
+.verdict-WA, .verdict-RE, .verdict-RF, .verdict-SE, .verdict-RJ { color: color(var(--redish) min-contrast(var(--background) 4.5)); }
+.verdict-TLE, .verdict-MLE, .verdict-OLE, .verdict-CE, .verdict-PC, .verdict-PE { color: color(var(--yellowish) min-contrast(var(--background) 4.5)); }
+.verdict-WT, .verdict-CP, .verdict-CPD, .verdict-JG, .verdict-JGD, .verdict-CMP { color: color(var(--bluish) min-contrast(var(--background) 4.5)); }
 
 /*@block*/
-/* A separator above a truncation notice. Isolated: border shorthand with a
- * color() value is the one construct here the original stylesheet never
- * used. */
+/* Hover feedback (+0.15 alpha over the base action fill); clickable <a href>
+ * elements also get the native link pointer cursor from minihtml itself. */
+a.test:hover { background-color: color(var(--foreground) alpha(0.16)); }
+a.config-run:hover, a.config-action:hover, a.config-detail:hover, a.config-next:hover { background-color: color(var(--foreground) alpha(0.27)); }
+a.config-stop:hover, a.config-jump:hover { background-color: color(var(--redish) alpha(0.35)); }
+html.light a.config-run:hover, html.light a.config-action:hover, html.light a.config-detail:hover, html.light a.config-next:hover { background-color: color(var(--foreground) alpha(0.25)); }
+
+/*@block*/
 .testcase-note { border-top: 1px solid color(var(--foreground) alpha(0.18)); }
-
-/*@block*/
-/* Underline removal, on its own so it cannot cost anything else. It is an
- * element selector because the link styling minihtml applies to <a href>
- * outranks a single class. If this block is dropped the chips keep their
- * colours and padding and only stay underlined. */
-a { text-decoration: none; }

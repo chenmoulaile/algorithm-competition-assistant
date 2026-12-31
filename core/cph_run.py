@@ -3,57 +3,44 @@ chain and session recovery, make_opd.
 
 Moved verbatim out of test_manager.py (docs/REFACTOR_SPEC.md sec 5.1)."""
 
-import sublime, sublime_plugin
+import sublime
 import os
-import re
-from sublime import Region, Phantom, PhantomSet
+from sublime import Region
 from os import path
-from time import monotonic, sleep, time
+from time import sleep, time
 import threading
 
-from ..Modules.ProcessManager import ProcessManager
-from .cph_settings import package_name, get_settings, get_tests_paths, load_all_tests, save_tests, save_tests_async, is_run_supported_ext, get_problem_limits, notify_io_error, get_problem_io, record_runtime, last_io_error
-from .cph_target import visible as context_menu_visible
-from .cph_jump import (diagnostics as parse_diagnostics,
-							esc, links_html, one_link, set_targets,
-							jump_to_location,
-							handle_event as handle_jump_event)
+from .cph_settings import (
+    get_settings,
+    get_tests_paths,
+    load_all_tests,
+    save_tests_async,
+    get_problem_limits,
+    notify_io_error,
+    record_runtime,
+)
+from .cph_jump import jump_to_location
 from .cph_build_mode import label as build_mode_label
-from .cph_views import (tag_run_view, tag_detail_view,
-							 detail_view_matches,
-							 views_owned_by, close_views, RUN_SOURCE)
+from .cph_views import tag_run_view, views_owned_by, close_views, RUN_SOURCE
 from .cph_std_ladder import reset as std_ladder_reset
-from .cph_calibrate import label as calibrate_label
 from .cph_parallel import run_batch as run_parallel_batch
 from .cph_checker import (config as checker_config,
 							   executable as checker_executable,
 							   judge as checker_judge)
-from .cph_stats import record_run as stats_record_run
-from .cph_stats import take_save_error as stats_take_save_error
-from .cph_subtasks import (parse as subtask_parse,
-								evaluate as subtask_evaluate,
-								html as subtask_html)
 from .cph_interactive import (config as interactor_config,
 								   executable as interactor_executable,
 								   run_case as interactive_run_case)
-from .cph_resources import read_resource
-from .cph_text import truncate_utf8, utf8_len
-from ..Highlight.test_interface import (get_test_styles, is_classic,
-                                     panel_theme)
-from .cph_verdict import (get_verdict, get_verdict_for_answers,
-							   get_verdict_by_name, build_line_diff,
-							   apply_output_limit,
-							   outputs_equal, find_crash_location,
-							   looks_like_crash)
+from .cph_text import utf8_len
+from .cph_verdict import get_verdict, find_crash_location, looks_like_crash
 from .cph_judge import judge as judge_run
-from .cph_gdb_trace import names_source as _names_source_impl
 from .cph_i18n import t, t_message
 
 from .cph_answers import _ordered_answers, _primary_answer
 from .cph_compile import _source_fingerprint, remember_compile, should_skip_compile
 from .cph_panel import _WA_RELEASE_HINTED, _names_source, _replay_crash, chain_continues, post_to_ui, run_view_status_label, tle_advisory
 from .cph_model import Test, Tester
-from .cph_text import clamp_output
+from .cph_run_spec import RunSpec
+from . import cph_store
 
 def _mo_rerun_after_busy(self, v, run_file, build_sys, clr_tests,
 						sync_out, code_view_id, load_session,
@@ -208,10 +195,25 @@ def _mo_apply_loaded_tests(self, loaded_data, my_epoch, run_file,
 		return  # the panel was rebuilt while the load was in flight
 	cards = [Test(x) for x in (loaded_data or [])
 			 if isinstance(x, dict)]
-	# A tests file that cannot be parsed yields []: the panel then shows
-	# an empty problem, and the only symptom is "my samples disappeared"
-	# - which reads exactly like the plugin forgetting to load them.
-	notify_io_error(run_file, kind='read')
+	# A tests file that cannot be parsed yields []. Never silently turn that
+	# into an empty test point: show the reason in a modal AND on the panel
+	# chip + body, and stop instead of judging an empty-input run the user
+	# never asked for. (load_all_tests already backed up corrupt bytes.)
+	load_error = notify_io_error(run_file, kind='read')
+	if load_error:
+		loaded_holder['failed'] = True
+		loaded_holder['load_error'] = load_error
+		self.delta_input = 0
+		v = self.view
+		try:
+			v.run_command('cph_test_manager',
+						  {'action': 'insert_opd_out', 'text': '\n' + load_error + '\n'})
+		except Exception:
+			pass
+		self.set_compile_bar(load_error, type='error',
+							 chip_text=t('tests_load_error_short'))
+		loaded_holder['tests'] = cards
+		return
 	if not load_session:
 		# Pressing Run starts a clean evaluation. The verdicts that came
 		# out of the tests file describe the *previous* run: leaving them
@@ -247,8 +249,8 @@ def _mo_dispatch_tests_load(run_file, clr_tests, load_worker,
 			if not tests_path or not os.path.exists(tests_path):
 				continue
 			try:
-				with open(tests_path, 'w', encoding='utf-8') as f:
-					f.write('[]')
+				if not cph_store.atomic_write_text(tests_path, '[]', prefix='.cph-tests-'):
+					raise OSError('atomic write failed')
 			except Exception as e:
 				# A file that cannot be emptied is not cosmetic: the next
 				# load_all_tests() merges it straight back, so the user
@@ -262,23 +264,12 @@ def _mo_dispatch_tests_load(run_file, clr_tests, load_worker,
 
 def _mo_make_process_manager(run_file, build_sys, time_limit_ms,
 							 memory_limit_mb):
-
-	process_manager = ProcessManager(
-		run_file,
-		build_sys,
-		run_settings=get_settings().get('run_settings')
-	)
-
-	# Optional: capture stderr (cerr etc.) separately so it is ignored
-	# when comparing the program output against the correct answer
-	if get_settings().get('ignore_stderr', True):
-		process_manager.set_separate_stderr(True)
-
-	if time_limit_ms is not None:
-		process_manager.set_time_limit(time_limit_ms)
-	if memory_limit_mb is not None:
-		process_manager.set_memory_limit(memory_limit_mb)
-	return process_manager
+	# Serial keeps its panel-level clamp_output() so the visible truncation
+	# marker is written to the view; the verdict still gets output_capped.
+	spec = RunSpec.from_settings(run_file, syntax=build_sys,
+								 time_limit_ms=time_limit_ms,
+								 memory_limit_mb=memory_limit_mb)
+	return spec.create_manager(cap_in_manager=False)
 
 
 def _mo_launch_tester(self, v, process_manager, tests, loaded_holder,
@@ -306,7 +297,7 @@ def _mo_launch_tester(self, v, process_manager, tests, loaded_holder,
 		# already-accepted ones, so drive the chain explicitly.
 		self.advance_chain()
 	else:
-		v.run_command('cph_test_manager', {'action': 'new_test'})
+		v.run_command('cph_test_manager', {'action': 'new_test', 'manual': False})
 
 
 def _mo_show_compile_success(self, cmp_data):
@@ -399,38 +390,18 @@ class CphRunMixin(object):
 		"""A fresh ProcessManager factory for one test.
 
 		Parallel runs and the benchmark need a manager per test: sharing the
-		serial one would mix up pipes, stderr and the running flag.
+		serial one would mix up pipes, stderr and the running flag. All limits,
+		file-IO names and output budget come from one RunSpec snapshot.
 		"""
-		settings = get_settings()
-		run_settings = settings.get('run_settings')
-		separate_stderr = bool(settings.get('ignore_stderr', True))
-		# The cap has to be handed to the manager itself: the parallel path reads
-		# the pipe in core, which cannot reach the panel's clamp_output().
-		try:
-			output_limit = int(settings.get('max_output_bytes', 0) or 0)
-		except (TypeError, ValueError):
-			output_limit = 0
-		file = self.dbg_file
-		build_sys = getattr(self, 'build_sys', None)
+		spec = RunSpec.from_settings(
+			self.dbg_file, syntax=getattr(self, 'build_sys', None),
+			time_limit_ms=time_limit_ms, memory_limit_mb=memory_limit_mb)
 
 		def make_manager():
-			manager = ProcessManager(file, build_sys, run_settings=run_settings)
-			# Parallel runs and the benchmark build their own managers, and a
-			# file-IO problem has to be a file-IO problem on every path: the
-			# serial panel, Ctrl+Alt+Shift+P and Ctrl+Alt+Shift+K must not
-			# disagree about where the answer comes from for the same binary.
-			manager.set_io_spec(get_problem_io(file))
-			if separate_stderr:
-				manager.set_separate_stderr(True)
-			if output_limit > 0:
-				manager.set_output_limit(output_limit)
-			if time_limit_ms is not None:
-				manager.set_time_limit(time_limit_ms)
-			if memory_limit_mb is not None:
-				manager.set_memory_limit(memory_limit_mb)
-			return manager
+			return spec.create_manager()
 
 		return make_manager
+
 	def checker_for(self):
 		"""Checker config for the file being tested, or None."""
 		target = None
@@ -934,7 +905,7 @@ class CphRunMixin(object):
 		for j in range(tester.test_iter, next_i):
 			tester.tests[j].fold = True
 		tester.test_iter = next_i
-		v.run_command('cph_test_manager', {'action': 'new_test'})
+		v.run_command('cph_test_manager', {'action': 'new_test', 'manual': False})
 		return True
 	def get_tie_pos(self, i):
 		v = self.view

@@ -1,13 +1,9 @@
-<div class="panel" style="padding: 2px 4px;">
-	<a class="test {test_type}" href="{fold_href}" style="color: color(var(--foreground)); background-color: {kind_bg}; padding: 0px 4px; margin-right: 8px;">
+<div class="panel card-head" style="padding: 4px 0px;">
+	<a class="test {test_type}" href="{fold_href}" style="color: color(var(--foreground)); background-color: {kind_bg};">
 		<span>{title}</span>
 	</a>
-
-	<a class="config config-detail" style="display: {copy_display}; color: color(var(--foreground) alpha(0.50)); padding: 0px; margin-right: 8px;" href="{copy_href}">
+	<a class="config config-detail" style="display: {copy_display}; color: color(var(--foreground) alpha(0.85));" href="{copy_href}">
 		<span>{copy_label}</span>
 	</a>
-
-	<a class="config" style="display: {meta_display}; padding: 0px; color: color(var(--foreground) alpha(0.50));">
-		<i class="runtime-info" style="font-style: normal">{meta}</i>
-	</a>
+	<span class="metric-value runtime-info" style="display: {meta_display}; color: color(var(--foreground) alpha(0.62));">{meta}</span>
 </div>

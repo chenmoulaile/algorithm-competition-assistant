@@ -16,9 +16,10 @@ back when the host was 3.3 - see v1.4.1 in RELEASE_NOTES_CN.md.
 
     python tests/check_py38.py
 
-The 3.8 floor is only half of the range: a construct that parses on 3.14 but
-not on 3.8 is caught by the oldest interpreter in the CI matrix (3.9), not by
-this file.
+Syntax is checked twice: ``ast.parse(..., feature_version=(3, 8))`` rejects
+grammar newer than Python 3.8, and a real ``compile(src, path, 'exec')`` runs
+CPython's symbol-table checks (plain ast.parse misses errors such as ``return``
+outside a function, which then fail at import time in the editor).
 """
 
 import ast
@@ -126,9 +127,20 @@ def main():
             problems.append('%s: unreadable (%s)' % (rel(path), e))
             continue
         try:
-            tree = ast.parse(src, filename=path)
+            # Parse with the 3.8 grammar so post-3.8 syntax fails even when CI
+            # executes this guard on a newer interpreter.
+            try:
+                tree = ast.parse(src, filename=path, feature_version=(3, 8))
+            except TypeError:
+                tree = ast.parse(src, filename=path)
+            # ast.parse alone skips symtable checks (allows `return` outside a
+            # function); compile('exec') enforces them without running code.
+            compile(src, path, 'exec')
         except SyntaxError as e:
             problems.append('%s:%s: syntax error (%s)' % (rel(path), e.lineno, e.msg))
+            continue
+        except (ValueError, TypeError) as e:
+            problems.append('%s: compile error (%s)' % (rel(path), e))
             continue
 
         for name, lineno in _imported_names(tree):

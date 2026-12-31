@@ -34,38 +34,45 @@ state = {
 
 
 def set_plugin_version(version):
-	state['plugin_version'] = version or ''
+	with _lock:
+		state['plugin_version'] = version or ''
 
 
 def plugin_version():
 	"""The build this host actually loaded, or '' before it was recorded."""
-	return state.get('plugin_version') or ''
+	with _lock:
+		return state.get('plugin_version') or ''
 
 
 def register_stress_view(view_id, user_file=None):
-	state.setdefault('stress_views', {})[view_id] = {'user_file': user_file}
+	with _lock:
+		state.setdefault('stress_views', {})[view_id] = {'user_file': user_file}
 
 
 def unregister_stress_view(view_id):
-	state.setdefault('stress_views', {}).pop(view_id, None)
+	with _lock:
+		state.setdefault('stress_views', {}).pop(view_id, None)
 
 
 def is_stress_view(view_id):
-	return view_id in state.get('stress_views', {})
+	with _lock:
+		return view_id in state.get('stress_views', {})
 
 
 def set_listener(server, port=None, view_id=None):
-	state['listener_running'] = server is not None
-	if server is None:
-		state['listener_port'] = None
-		state['listener_view_id'] = None
-	else:
-		state['listener_port'] = port
-		state['listener_view_id'] = view_id
+	with _lock:
+		state['listener_running'] = server is not None
+		if server is None:
+			state['listener_port'] = None
+			state['listener_view_id'] = None
+		else:
+			state['listener_port'] = port
+			state['listener_view_id'] = view_id
 
 
 def is_listener_running():
-	return bool(state.get('listener_running'))
+	with _lock:
+		return bool(state.get('listener_running'))
 
 
 # --------------------------------------------------------------------------
@@ -226,23 +233,28 @@ def kill_all_live():
 def register_temp_dir(directory):
 	"""Remember a scratch directory the plugin is responsible for."""
 	if directory:
-		_temp_dirs.add(directory)
+		with _lock:
+			_temp_dirs.add(directory)
 
 
 def unregister_temp_dir(directory):
-	_temp_dirs.discard(directory)
+	with _lock:
+		_temp_dirs.discard(directory)
 
 
 def temp_dir_count():
-	return len(_temp_dirs)
+	with _lock:
+		return len(_temp_dirs)
 
 
 def clean_temp_dirs():
 	"""Remove this session's scratch directories; returns how many went away."""
 	import shutil
+	with _lock:
+		directories = list(_temp_dirs)
+		_temp_dirs.clear()
 	removed = 0
-	for directory in list(_temp_dirs):
-		_temp_dirs.discard(directory)
+	for directory in directories:
 		try:
 			shutil.rmtree(directory, ignore_errors=True)
 			removed += 1

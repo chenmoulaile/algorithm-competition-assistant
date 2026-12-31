@@ -21,6 +21,7 @@ import os
 import shlex
 import subprocess
 import tempfile
+import threading
 
 from .cph_i18n import t
 from .cph_verdict import is_crash_exit_code
@@ -57,6 +58,7 @@ DEFAULT_COMPILE_CMD = 'g++ -O2 -std=c++17 -I "{checker_dir}" "{checker}" -o "{ch
 
 #: checker path -> (mtime, exe_path) so a checker is built once per session
 _compiled = LockedDict()
+_build_lock = threading.RLock()
 #: checker path -> (mtime, error). A failed build is remembered for the same
 #: source mtime so a broken checker does not retry (and block the UI) on every
 #: single test; editing the source changes the mtime and clears it.
@@ -201,6 +203,12 @@ def _is_binary(path):
 
 
 def executable(cfg):
+	"""Path of the runnable checker; one build per checker at a time."""
+	with _build_lock:
+		return _executable(cfg)
+
+
+def _executable(cfg):
 	"""Path of the runnable checker, compiling it on first use.
 
 	Returns (path, error_message). error_message is '' on success.
@@ -309,48 +317,9 @@ def _reap(proc):
 	output .exe so the next compile failed with "Permission denied". Take the
 	whole tree down, the way the runner's _kill_tree does.
 	"""
-	if proc is None:
+	if proc is None or proc.poll() is not None:
 		return
-	try:
-		if proc.poll() is not None:
-			return
-	except Exception:
-		pass
-	pid = getattr(proc, 'pid', None)
-	if os.name == 'nt':
-		if pid:
-			try:
-				subprocess.Popen(
-					['taskkill', '/F', '/T', '/PID', str(pid)],
-					stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-					startupinfo=hidden_startupinfo()).wait(timeout=3)
-			except Exception:
-				pass
-	else:
-		# A group kill is ONLY safe when this child leads its own process
-		# group (setsid / start_new_session). The compile path does that
-		# (preexec_fn=os.setsid above), but judge() and the interactor spawn
-		# their Popen without it - for those, getpgid(pid) is the plugin
-		# host's own group and killpg() would SIGKILL Sublime itself along
-		# with every unsaved buffer. Take the group down only when the child
-		# is genuinely its leader; otherwise kill just this one PID.
-		try:
-			import signal
-			pgid = os.getpgid(pid)
-			if pgid == pid:
-				os.killpg(pgid, signal.SIGKILL)
-			else:
-				os.kill(pid, signal.SIGKILL)
-		except Exception:
-			pass
-	try:
-		proc.kill()
-	except Exception:
-		pass
-	try:
-		proc.wait(timeout=2)
-	except Exception:
-		pass
+	cph_proc.kill_tree(proc)
 
 
 def judge(cfg, exe, input_text, output_text, expected_text, workdir=None):

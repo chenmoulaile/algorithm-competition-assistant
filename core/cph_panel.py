@@ -3,53 +3,34 @@
 
 Moved verbatim out of test_manager.py (docs/REFACTOR_SPEC.md sec 5.1)."""
 
-import sublime, sublime_plugin
+import sublime
 import os
-import re
 from sublime import Region, Phantom, PhantomSet
 from os import path
-from time import monotonic, sleep, time
-import threading
 
-from ..Modules.ProcessManager import ProcessManager
-from .cph_settings import package_name, get_settings, get_tests_paths, load_all_tests, save_tests, save_tests_async, is_run_supported_ext, get_problem_limits, notify_io_error, get_problem_io, record_runtime, last_io_error
-from .cph_target import visible as context_menu_visible
-from .cph_jump import (diagnostics as parse_diagnostics,
-							esc, links_html, one_link, set_targets,
-							jump_to_location,
-							handle_event as handle_jump_event)
+from .cph_settings import get_settings, get_problem_io
+from .cph_jump import (
+    diagnostics as parse_diagnostics,
+    links_html,
+    set_targets,
+    handle_event as handle_jump_event,
+)
 from .cph_build_mode import label as build_mode_label
-from .cph_views import (tag_run_view, tag_detail_view,
-							 detail_view_matches,
-							 views_owned_by, close_views)
-from .cph_std_ladder import reset as std_ladder_reset
+from .cph_views import views_owned_by
 from .cph_calibrate import label as calibrate_label
-from .cph_parallel import run_batch as run_parallel_batch
-from .cph_checker import (config as checker_config,
-							   executable as checker_executable,
-							   judge as checker_judge)
 from .cph_stats import record_run as stats_record_run
 from .cph_stats import take_save_error as stats_take_save_error
 from .cph_subtasks import (parse as subtask_parse,
 								evaluate as subtask_evaluate,
 								html as subtask_html)
-from .cph_interactive import (config as interactor_config,
-								   executable as interactor_executable,
-								   run_case as interactive_run_case)
 from .cph_resources import read_resource
-from .cph_text import truncate_utf8, utf8_len
-from ..Highlight.test_interface import (get_test_styles, is_classic,
-                                     panel_theme)
-from .cph_verdict import (get_verdict, get_verdict_for_answers,
-							   get_verdict_by_name, build_line_diff,
-							   apply_output_limit,
-							   outputs_equal, find_crash_location,
-							   looks_like_crash)
-from .cph_judge import judge as judge_run
+from ..Highlight.test_interface import get_test_styles, panel_theme, is_classic
+from .cph_verdict import build_line_diff
 from .cph_gdb_trace import names_source as _names_source_impl
-from .cph_i18n import t, t_message
+from .cph_i18n import t
 
-from .cph_render import _label_prefixed, estimate_panel_width_px
+from .cph_render import (_label_prefixed, estimate_panel_width_px, _limits_for,
+                         _limit_reference)
 
 # ------------------------------------------------------ output pump plumbing
 #: Bytes taken from the program's stdout per read. The pump must ask for a
@@ -457,115 +438,151 @@ class CphPanelMixin(object):
 
 		phantom = Phantom(Region(self.view.size() - 1), content, sublime.LAYOUT_BLOCK, onclick)
 		return phantom
-	def update_configs(self, update_last=None, only_ids=None):
-		"""Rebuild the test cards.
+	def _slot_layout_sig(self, tester, k):
+		"""O(n) offsets and slot-presence flags without joining output strings.
 
-		`update_last` keeps its old meaning (rebuild only the newest card of a
-		chain step). `only_ids` widens that to any set of test indices: the
-		walk still visits every card, because their text lengths decide where
-		every later phantom sits, but only the listed cards are redrawn.
+		Each record unpacks as:
+		(running, fold, has_acc, in_len, out_len, card_pt, accdec_pt).
+		"""
+		recs = []
+		pt = 0
+		for i in range(k):
+			card = tester.tests[i]
+			running = bool(tester.proc_run and i == tester.running_test)
+			fold = bool(card.fold)
+			in_len = len(card.test_string)
+			out_len = len(tester.prog_out[i]) if i < len(tester.prog_out) else 0
+			rt_zero = str(getattr(card, 'rtcode', '0')) == '0'
+			has_acc = bool((not running) and (not fold) and rt_zero and out_len > 0)
+			c_pt = pt
+			if running:
+				pt += in_len + out_len + 2
+			elif not fold:
+				pt += in_len + out_len + 1
+			a_pt = pt
+			if not fold:
+				pt += 2
+			recs.append((running, fold, has_acc, in_len, out_len, c_pt, a_pt))
+		return (k, bool(tester.proc_run), tuple(recs))
+
+	def _compute_slot_plan(self, tester, k, sig, want_next):
+		"""Build slot -> (owner, kind), card_map and optional next-title slot."""
+		slots = []
+		card_map = {}
+		for i, rec in enumerate(sig[2]):
+			has_acc = rec[2]
+			c_pt, a_pt = rec[5], rec[6]
+			card_slot = len(slots)
+			slots.append((i, 'card'))
+			acc_slot = None
+			if has_acc:
+				acc_slot = len(slots)
+				slots.append((i, 'acc'))
+			card_map[i] = (card_slot, acc_slot, c_pt, a_pt)
+		next_slot = None
+		# Slot layout must be IDENTICAL for full and incremental updates:
+		# next-title lives at its stable slot at the end whenever not running,
+		# and only build_ids decides whether its content is redrawn now.
+		if not sig[1]:
+			next_slot = len(slots)
+			slots.append((None, 'next'))
+		return {'slots': slots, 'card_map': card_map, 'next_slot': next_slot}
+
+	def _render_slot_entries(self, tester, plan, build_ids, float_tol):
+		"""Render config/accept chips only for owners in `build_ids`."""
+		out = {}
+		card_map = plan['card_map']
+		owners = sorted(o for o in build_ids
+						if o is not None and 0 <= o < len(tester.tests))
+		for owner in owners:
+			card_slot, acc_slot, c_pt, a_pt = card_map[owner]
+			card = tester.tests[owner]
+			running = bool(tester.proc_run and owner == tester.running_test)
+			out_text = tester.output_at(owner)
+			out[card_slot] = card.get_config(
+				owner, c_pt, self.on_test_action, out_text, self.view,
+				running=running)
+			if acc_slot is not None:
+				acc_type = ('decline' if card.is_correct_answer(out_text, float_tol)
+							else 'accept')
+				out[acc_slot] = card.get_accdec(
+					owner, a_pt, self.on_accdec_action, acc_type, self.view)
+		if None in build_ids and plan['next_slot'] is not None:
+			out[plan['next_slot']] = self.get_next_title()
+		return out
+
+	def update_configs(self, update_last=None, only_ids=None):
+		"""Rebuild test cards, writing only the PhantomSets that must change.
+
+		When `only_ids` / `update_last` touches cards whose slot positions are
+		unchanged, only those cards are rendered and their PhantomSets updated.
+		If an unrelated card's fold / accept-chip slot changed so slots shifted,
+		every slot whose (owner, kind) changed is rewritten too, and removed
+		slots are cleared - no stale neighbour card can remain on screen.
 		"""
 		v = self.view
 		tester = self.tester
 		if tester is None:
 			return
-		# Anything the pump queued for display must be on screen and folded
-		# into prog_out before the walk below measures text lengths and pins
-		# phantoms to offsets: a chunk flushed after the rebuild inserted at
-		# the moved delta_input and landed inside the NEXT card's region.
 		tester.flush_pending_out()
-		_float_tolerance = get_settings().get('float_tolerance', 0) or 0
-		configs = []
-		if tester.proc_run:
-			k = tester.test_iter + 1
-		else:
-			k = tester.test_iter
+		float_tol = get_settings().get('float_tolerance', 0) or 0
+		k = (tester.test_iter + 1) if tester.proc_run else tester.test_iter
 		k = min(k, len(tester.tests))
-		pt = 0
-		_last_test_entry = -1
-		# A chain step pushes one card, but the walk still has to visit the
-		# earlier ones: their text lengths decide where the last card sits and
-		# what region its phantom covers. What it does not have to do is build
-		# their markup and re-decide accept/decline for every stored output -
-		# that made a run of N samples rebuild all N cards once per sample.
 		only = set(only_ids) if only_ids else ((k - 1,) if update_last else None)
-		touched = set()
-		for i in range(k):
-			build = only is None or i in only
-			running = tester.proc_run and i == tester.running_test
+		sig = self._slot_layout_sig(tester, k)
+		cache_key = (id(v), id(tester), id(self.test_phantoms))
+		cached = getattr(self, '_slot_plan_cache', None)
+		plan = self._compute_slot_plan(tester, k, sig, want_next=(only is None))
+		new_slots = plan['slots']
+		phantoms = self.test_phantoms
 
-			config = tester.tests[i].get_config(
-				i,
-				pt,
-				self.on_test_action,
-				tester.output_at(i),
-				self.view,
-				running=running
-			) if build else None
-			_last_test_entry = len(configs)
-			if build:
-				touched.add(_last_test_entry)
-			configs.append(config)
-
-			out_len = len(tester.output_at(i))
-			if running:
-				pt += len(tester.tests[i].test_string) + out_len + 2
-			elif not tester.tests[i].fold:
-				pt += len(tester.tests[i].test_string) + out_len + 1
-
-			# getattr for safety, matching the other three call sites
-			out_text = tester.output_at(i)
-			if (not running and not tester.tests[i].fold
-					and str(getattr(tester.tests[i], 'rtcode', '0')) == '0'
-					and out_text):
-				if build:
-					if tester.tests[i].is_correct_answer(out_text, _float_tolerance):
-						type = 'decline'
-					else:
-						type = 'accept'
-					accdec = tester.tests[i].get_accdec(
-						i,
-						pt,
-						self.on_accdec_action,
-						type,
-						self.view
-					)
-				else:
-					# None keeps the phantom indices of every later card exact.
-					accdec = None
-				if build and accdec is not None:
-					touched.add(len(configs))
-				configs.append(accdec)
-
-			if not tester.tests[i].fold:
-				pt += 2
-
-		if not tester.proc_run and only is None:
-			configs.append(self.get_next_title())
-
-		while len(self.test_phantoms) < len(configs):
-			self.test_phantoms.append(PhantomSet(v, 'test-phantom-' + str(len(self.test_phantoms))))
-
-		hide_phantoms = v.settings().get('hide_phantoms')
+		cache_hit = bool(cached and cached['key'] == cache_key)
+		clear_slots = set()
 		if only is None:
-			for i in range(len(configs)):
-				self.test_phantoms[i].update([configs[i]] if not hide_phantoms else [])
-
-			for i in range(len(configs), len(self.test_phantoms)):
-				self.test_phantoms[i].update([])
+			build_ids = set(range(k))
+			if plan['next_slot'] is not None:
+				build_ids.add(None)
+			clear_slots = set(range(len(new_slots), len(phantoms)))
+		elif not phantoms and not cache_hit:
+			# Fresh empty PhantomSet list: draw ONLY the requested cards.
+			build_ids = set(only)
+		elif cache_hit:
+			build_ids = set(only)
+			old_slots = cached['plan']['slots']
+			max_slots = max(len(old_slots), len(new_slots))
+			for slot_idx in range(max_slots):
+				old_e = old_slots[slot_idx] if slot_idx < len(old_slots) else None
+				new_e = new_slots[slot_idx] if slot_idx < len(new_slots) else None
+				if old_e != new_e:
+					if new_e is None:
+						clear_slots.add(slot_idx)
+					elif new_e[0] is None:
+						build_ids.add(None)
+					else:
+						build_ids.add(new_e[0])
 		else:
-			for i in sorted(touched):
-				if i < len(self.test_phantoms):
-					self.test_phantoms[i].update(
-						[configs[i]] if not hide_phantoms else [])
+			# Cache lost while old phantoms may still be on screen: rewrite all.
+			build_ids = set(range(k))
+			if plan['next_slot'] is not None:
+				build_ids.add(None)
+			clear_slots = set(range(len(new_slots), len(phantoms)))
 
-		if not hide_phantoms:
-			# Delayed so the layout/viewport settles before measuring
+		entries = self._render_slot_entries(tester, plan, build_ids, float_tol)
+		while len(phantoms) < len(new_slots):
+			phantoms.append(PhantomSet(v, 'test-phantom-' + str(len(phantoms))))
+		hide = v.settings().get('hide_phantoms')
+		write_slots = set(range(len(new_slots))) if only is None else set(entries.keys())
+		for slot_idx in sorted(write_slots):
+			if 0 <= slot_idx < len(new_slots) and slot_idx < len(phantoms):
+				content = entries.get(slot_idx)
+				phantoms[slot_idx].update([content] if (content is not None and not hide) else [])
+		for slot_idx in sorted(clear_slots):
+			if 0 <= slot_idx < len(phantoms) and slot_idx not in write_slots:
+				phantoms[slot_idx].update([])
+		self._slot_plan_cache = {'key': cache_key, 'sig': sig, 'plan': plan}
+
+		if not hide:
 			self.schedule_auto_fit_panel_width()
-
-		# Re-anchor the summary bar here as well: expanding a folded (AC)
-		# test inserts its text and would otherwise leave the summary
-		# phantom stranded inside that test's block.
 		self.update_summary_bar()
 	def schedule_auto_fit_panel_width(self, delay=150):
 		"""Coalesce auto-fit requests into one pending measurement.
@@ -614,6 +631,10 @@ class CphPanelMixin(object):
 		# steady state is the one that must fit, or the panel would jump every
 		# time a run starts and ends.
 		tester = getattr(self, 'tester', None)
+		tl, ml = _limits_for(self.view)
+		t_ref = _limit_reference(tl, 'ms')
+		m_ref = _limit_reference(ml, 'MB')
+		aligned = (not is_classic()) and get_settings().get('panel_style', 'full') != 'classic'
 		if tester is not None and getattr(tester, 'tests', None):
 			for i, card in enumerate(tester.tests):
 				segs = [' ' + t('test_label') + ' ' + str(i + 1) + ' ',
@@ -624,9 +645,13 @@ class CphPanelMixin(object):
 				if runtime == '-':
 					runtime = '0ms'
 				segs.append(' ' + _label_prefixed(runtime, 'time') + ' ')
+				if aligned and t_ref:
+					segs.append(' ' + t_ref + ' ')
 				if card.memory not in ('-', None):
 					memory = card.get_nice_memory().replace('&nbsp;', ' ')
 					segs.append(' ' + _label_prefixed(memory, 'memory') + ' ')
+					if aligned and m_ref:
+						segs.append(' ' + m_ref + ' ')
 				rows.append(tuple(segs))
 		# Always present when the panel is not mid-run, and the only row an
 		# empty panel has: without it a fresh -run view measured 0 and the

@@ -5,11 +5,11 @@ on:
   pull_request:
   workflow_dispatch:
 
-# One run per commit: publishing a release pushes both the branch and the tag,
-# which used to start two identical runs and email every failure twice. The
-# cancelled duplicate is grey, not red.
+# One run per ref: superseded commits on the SAME branch cancel each other,
+# but pushing a release tag must NOT cancel the main-branch check run (and
+# vice versa) - a cancelled check on the release commit looks grey/unfinished.
 concurrency:
-  group: tests-${{ github.sha }}
+  group: tests-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -89,9 +89,11 @@ jobs:
       - name: Import guards reject directories, not files
         run: python tests/check_import_dir.py
 
-      # Numbers for the "is a C++ rewrite worth it" answer. Not a gate: it
-      # prints what the Python parts cost compared with a g++ compile.
-      - name: Cost of the Python layer (informational)
+      # Section 1-6 print the Python-cost breakdown; sections 7-15 assert the
+      # REFACTOR_SPEC performance regressions (PCH, incremental panel, diff,
+      # truncation, OS memory peak, caches, thread joins, fold) and exit 1 on
+      # failure, so this IS a gate (as spec section 3 requires).
+      - name: Python layer cost and performance regression gates
         if: always()
         run: python tests/check_perf.py
 

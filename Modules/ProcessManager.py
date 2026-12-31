@@ -99,11 +99,11 @@ def _needs_shell(cmd):
 def _absolutize_exe(cmd, run_cwd):
 	"""Make a relative executable in `cmd` absolute against `run_cwd`.
 
-	Windows-only, and only for the first token: CreateProcess resolves the
-	executable in the PARENT's working directory, so a custom run_cmd like
-	`"{file_name}.exe"` failed whenever Sublime was started in another
-	folder, even though the binary sat next to the source. Bare command
-	names (`g++`, `python`) are left alone - they come from PATH.
+	First token only, on all platforms: CreateProcess searches the parent's
+	working directory rather than Popen(cwd=...), and POSIX execvp does not
+	search cwd for a bare name without a slash. Explicit binary names and
+	paths (`./prog`, `crash.exe`) are resolved; bare tool names (`g++`,
+	`python`) are left to PATH.
 	"""
 	if not cmd or not run_cwd:
 		return cmd
@@ -582,7 +582,7 @@ class ProcessManager(object):
 			self._live_keys.add(key)
 			cph_state.register_live(
 				key,
-				lambda p=proc: p.poll() is None,
+				lambda p=proc: cph_proc.poll_proc(p) is None,
 				lambda p=proc, s=self: s._kill_tree(p),
 				exe_path=exe_path)
 		except Exception as e:
@@ -617,34 +617,7 @@ class ProcessManager(object):
 		P0-3: a process that already exited must never be handed to taskkill or
 		killpg - by then its PID may belong to an unrelated process.
 		"""
-		if p is None:
-			return
-		try:
-			if p.poll() is not None:
-				return
-		except Exception:
-			pass
-		if sublime.platform() == 'windows':
-			try:
-				subprocess.Popen(
-					['taskkill', '/F', '/T', '/PID', str(p.pid)],
-					stdout=subprocess.DEVNULL,
-					stderr=subprocess.DEVNULL,
-					startupinfo=_hidden_startupinfo()
-				).wait(timeout=3)
-				return
-			except Exception:
-				pass
-		else:
-			try:
-				os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-				return
-			except Exception:
-				pass
-		try:
-			p.kill()
-		except Exception:
-			pass
+		cph_proc.kill_tree(p)
 
 	def _popen_compile(self, cmd):
 		"""Run one compile command; return (returncode, decoded output)."""
@@ -973,18 +946,17 @@ class ProcessManager(object):
 		self.close_stderr()
 		PIPE = subprocess.PIPE
 
+		# Resolve a relative executable token against the directory the program
+		# runs in on EVERY platform (on POSIX 'crash.exe' or 'prog' without ./
+		# is not searched in cwd by execvp otherwise).
+		cmd = _absolutize_exe(cmd, run_cwd)
 		creationflags = 0
-		if sublime.platform() == 'windows':
+		if os.name == 'nt':
 			use_shell = False
 			startupinfo = _hidden_startupinfo()
 			# Own process group so the shell + program can be killed as a
 			# tree instead of leaving the program running (see terminate()).
 			creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
-			# CreateProcess searches the PARENT's working directory for the
-			# executable, not the cwd= handed to Popen: a relative exe in a
-			# custom run_cmd failed whenever Sublime was started elsewhere.
-			# Make it absolute against the directory the program will run in.
-			cmd = _absolutize_exe(cmd, run_cwd)
 		else:
 			startupinfo = None
 			# Only go through a shell when the command actually needs one
@@ -1023,7 +995,7 @@ class ProcessManager(object):
 		self.stdin_closed = False
 
 		try:
-						self.process = cph_proc.popen(
+			self.process = cph_proc.popen(
 				cmd,
 				shell=use_shell,
 				stdin=PIPE,
@@ -1088,16 +1060,23 @@ class ProcessManager(object):
 			self._mem_sampler = None
 
 	def finish_memory_sampling(self):
-		"""Stop the sampler and return the peak memory usage in MB."""
-		if self._mem_sampler is None:
-			return self.peak_memory_mb
-		try:
-			peak = self._mem_sampler.stop()
-			if peak:
-				self.peak_memory_mb = bytes_to_mb(peak)
-		except Exception:
-			pass
-		self._mem_sampler = None
+		"""Stop the sampler and return the peak memory usage in MB.
+
+		Combines the live-sampled peak with the exact per-process rusage peak
+		collected by wait4() at reap time (POSIX), so a millisecond-scale spike
+		between two 25 ms samples is still measured.
+		"""
+		sampled = 0
+		if self._mem_sampler is not None:
+			try:
+				sampled = self._mem_sampler.stop() or 0
+			except Exception:
+				sampled = 0
+			self._mem_sampler = None
+		rusage_peak = cph_proc.peak_rss_bytes(getattr(self, 'process', None))
+		best = max(int(sampled or 0), int(rusage_peak or 0))
+		if best:
+			self.peak_memory_mb = bytes_to_mb(best)
 		return self.peak_memory_mb
 
 	def get_peak_memory_mb(self):
@@ -1179,7 +1158,7 @@ class ProcessManager(object):
 		proc = getattr(self, 'process', None)
 		if proc is None:
 			return 0
-		rc = proc.poll()
+		rc = cph_proc.poll_proc(proc)
 		# First observation that the child is gone is its stop timestamp: a
 		# judge bills the program up to its exit and nothing after it, so
 		# draining the pipe, reading stderr and stopping the memory sampler
@@ -1215,10 +1194,7 @@ class ProcessManager(object):
 		up to one poll step - which on a 100 ms limit was enough to flip AC
 		into TLE.
 		"""
-		try:
-			return self.process.wait(timeout)
-		except Exception:
-			return None
+		return cph_proc.wait_proc(getattr(self, 'process', None), timeout)
 
 	def _normalize_newlines(self, text, final=False):
 		"""Translate CRLF / lone CR into LF, like universal_newlines did.
@@ -1410,61 +1386,10 @@ class ProcessManager(object):
 
 		# Everything below works on `proc`, not on self.process: terminate_async
 		# hands us the process it meant to kill, and a new run may already have
-		# replaced self.process while this thread was still queueing.
-		if sublime.platform() == 'windows':
-			# The evaluated program can be a child of the shell, so a plain
-			# kill(pid) would leave it running: kill the whole tree.
-			try:
-				subprocess.Popen(
-					['taskkill', '/F', '/T', '/PID', str(pid)],
-					stdout=subprocess.DEVNULL,
-					stderr=subprocess.DEVNULL,
-					startupinfo=_hidden_startupinfo()
-				).wait(timeout=3)
-			except Exception:
-				try:
-					proc.kill()
-				except Exception:
-					pass
-		else:
-			# linux AND osx: the child leads its own session (setsid), so
-			# killing the process group is the only way to reach the real
-			# program. Escalate to SIGKILL if SIGTERM is ignored.
-			# self.pgid belongs to whichever process is current, so it may only
-			# be used when this call targets that one.
-			pgid = getattr(self, 'pgid', None) if proc is getattr(self, 'process', None) else None
-			if not pgid:
-				try:
-					pgid = os.getpgid(pid)
-				except Exception:
-					pgid = None
-			if pgid:
-				try:
-					os.killpg(pgid, signal.SIGTERM)
-				except Exception:
-					pgid = None
-			if pgid:
-				# The session leader may exit while a child in the same process
-				# group ignores SIGTERM. Wait on the group, not proc.poll(), then
-				# escalate while that group still exists.
-				deadline = time.monotonic() + 0.6
-				while time.monotonic() < deadline:
-					try:
-						os.killpg(pgid, 0)
-					except OSError:
-						pgid = None
-						break
-					time.sleep(0.05)
-				if pgid:
-					try:
-						os.killpg(pgid, signal.SIGKILL)
-					except Exception:
-						pass
-			else:
-				try:
-					proc.kill()
-				except Exception:
-					pass
+		# replaced self.process while this thread was still queueing. The shared
+		# finalizer checks poll(), never signals the host group, escalates from
+		# SIGTERM to SIGKILL after 0.6s and kills leftover group descendants.
+		cph_proc.kill_tree(proc, grace=0.6)
 
 		# The process is being killed: clear the running marker right here
 		# so a follow-up run_file() never trips over the stale flag even

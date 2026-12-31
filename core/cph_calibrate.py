@@ -18,9 +18,12 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 
 from .cph_i18n import t
+from .cph_locks import LockedDict
+from . import cph_store
 from .cph_checker import hidden_startupinfo
 
 #: ops/second of the reference machine. Calibrated so that a modern desktop
@@ -45,7 +48,8 @@ int main() {
 
 DEFAULT_COMPILE_CMD = 'g++ -O2 -std=c++17 "{src}" -o "{exe}"'
 
-_cache = {}
+_cache = LockedDict()
+_factor_lock = threading.RLock()
 
 
 def store_path():
@@ -67,60 +71,32 @@ def store_path():
 
 def load_factor():
 	"""The stored factor, or None when the machine was never calibrated."""
-	if 'factor' in _cache:
+	with _factor_lock:
+		if 'factor' in _cache:
+			return _cache['factor']
+		try:
+			data = cph_store.read_json(store_path(), {})
+			factor = float(data.get('factor'))
+			_cache['factor'] = factor if factor > 0 else None
+		except Exception:
+			_cache['factor'] = None
 		return _cache['factor']
-	try:
-		with open(store_path(), 'r', encoding='utf-8') as f:
-			data = json.load(f)
-		factor = float(data.get('factor'))
-		_cache['factor'] = factor if factor > 0 else None
-	except Exception:
-		_cache['factor'] = None
-	return _cache['factor']
 
 
 def save_factor(factor, score=None):
-	_cache['factor'] = factor
-	try:
+	with _factor_lock:
+		_cache['factor'] = factor
 		payload = {'factor': factor, 'score': score,
 				   'measured': time.strftime('%Y-%m-%d %H:%M:%S')}
-		with open(store_path(), 'w', encoding='utf-8') as f:
-			json.dump(payload, f, indent=1)
-		return True
-	except Exception:
-		return False
+		return cph_store.atomic_write_text(
+			store_path(), json.dumps(payload, ensure_ascii=False, indent=1),
+			prefix='.cph-machine-')
 
 
 def _kill_process_tree(proc):
 	"""Kill and reap a calibration process, including shell descendants."""
-	if proc is None:
-		return
-	if os.name == 'nt':
-		try:
-			if proc.poll() is None:
-				subprocess.Popen(
-					['taskkill', '/F', '/T', '/PID', str(proc.pid)],
-					stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-					startupinfo=hidden_startupinfo()).wait(timeout=3)
-		except Exception:
-			try:
-				proc.kill()
-			except Exception:
-				pass
-	else:
-		# The shell is created in its own session below; killpg also reaches
-		# its compiler child if the shell itself has already exited.
-		try:
-			os.killpg(proc.pid, signal.SIGKILL)
-		except Exception:
-			try:
-				proc.kill()
-			except Exception:
-				pass
-	try:
-		proc.wait(timeout=2)
-	except Exception:
-		pass
+	from . import cph_proc
+	cph_proc.kill_tree(proc)
 
 
 def measure(workdir=None, compile_cmd=DEFAULT_COMPILE_CMD, compiler='g++'):

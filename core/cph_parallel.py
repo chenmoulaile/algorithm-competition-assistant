@@ -150,18 +150,26 @@ def _wait_parallel_process(manager, deadline, cancel):
 
 
 def _finish_parallel_pipes(manager, drain_th, feed_th, chunks, io_files):
-    """Join the drain/feeder threads and pick up the last pipeline bytes."""
+    """Join drain/feeder threads; True only when both really exited.
+
+    If the leader exited but a background grandchild still holds the pipe
+    open, cleaning our own recorded session group (never the host group)
+    lets drain reach EOF so we never read concurrently with a live reader.
+    """
+    drain_alive = False
     if drain_th is not None:
-        # The drain thread and the last bytes written before the process
-        # died race each other; after the join, one final drain picks up
-        # whatever landed in the pipe in between. Only do that final read
-        # when the thread is really gone: a grandchild that inherited
-        # stdout can keep it alive, and two readers on one pipe corrupt
-        # the output.
         drain_th.join(timeout=2)
         if drain_th.is_alive():
+            try:
+                from . import cph_proc
+                raw = getattr(manager, 'process', None)
+                if raw is not None:
+                    cph_proc.cleanup_session(raw)
+            except Exception:
+                pass
             drain_th.join(timeout=1)
-        if not drain_th.is_alive():
+        drain_alive = drain_th.is_alive()
+        if not drain_alive:
             try:
                 while True:
                     part = manager.read(_OUT_CHUNK)
@@ -171,12 +179,18 @@ def _finish_parallel_pipes(manager, drain_th, feed_th, chunks, io_files):
                         chunks.append(part)
             except Exception:
                 pass
-    if feed_th.is_alive():
-        # P2 8.4: the stdin feeder thread used to be left behind (never
-        # joined). It can still be blocked in insert() when the process
-        # was killed on the deadline; a bounded join leaves no worker
-        # thread behind after the result is returned.
+    feed_alive = feed_th.is_alive()
+    if feed_alive:
         feed_th.join(timeout=1.0)
+        feed_alive = feed_th.is_alive()
+        if feed_alive:
+            try:
+                manager.terminate()
+            except Exception:
+                pass
+            feed_th.join(timeout=1.0)
+            feed_alive = feed_th.is_alive()
+    return not (drain_alive or feed_alive)
 
 
 def _collect_parallel_outputs(manager, io_files, chunks, started):
@@ -412,7 +426,15 @@ def _run_one(make_manager, input_text, expected, time_limit_ms, memory_limit_mb,
         drain_th.start()
 
         killed, cancelled = _wait_parallel_process(manager, deadline, cancel)
-        _finish_parallel_pipes(manager, drain_th, feed_th, chunks, io_files)
+        pipes_joined = _finish_parallel_pipes(manager, drain_th, feed_th, chunks, io_files)
+        if not pipes_joined and not cancelled:
+            # Worker/feeder did not finish within its bounded join after
+            # cleanup: treat as a timeout (docs/REFACTOR_SPEC.md sec 3/8.4).
+            killed = True
+            try:
+                manager.terminate()
+            except Exception:
+                pass
         (rtcode, stdout, stderr, runtime, memory,
          capped) = _collect_parallel_outputs(manager, io_files, chunks,
                                              started)

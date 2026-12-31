@@ -32,85 +32,71 @@ VERDICT_TYPE = {
     'failed': 'FAILED',
 }
 
+# Colors are intentionally absent here: badges/panels take their palette from
+# the semantic CSS tokens in cph_render (docs/REFACTOR_SPEC.md sec 4.2).
 VERDICTS = {
     'unknown_error': {
         'name': VERDICT_NAME['unknown_error'],
-        'color': '#0000ff',
         'type': VERDICT_TYPE['failed'],
     },
     'accepted': {
         'name': VERDICT_NAME['accepted'],
-        'color': '#49cd32',
         'type': VERDICT_TYPE['passed'],
     },
     'partially_correct': {
         'name': VERDICT_NAME['partially_correct'],
-        'color': '#ed9813',
         'type': VERDICT_TYPE['failed'],
     },
     'presentation_error': {
         'name': VERDICT_NAME['presentation_error'],
-        'color': '#ff778e',
         'type': VERDICT_TYPE['failed'],
     },
     'wrong_answer': {
         'name': VERDICT_NAME['wrong_answer'],
-        'color': '#d3140d',
         'type': VERDICT_TYPE['failed'],
     },
     'time_limit_exceed': {
         'name': VERDICT_NAME['time_limit_exceed'],
-        'color': '#0c0066',
         'type': VERDICT_TYPE['failed'],
     },
     'memory_limit_exceed': {
         'name': VERDICT_NAME['memory_limit_exceed'],
-        'color': '#5300a7',
         'type': VERDICT_TYPE['failed'],
     },
     'output_limit_exceed': {
         'name': VERDICT_NAME['output_limit_exceed'],
-        'color': '#8300a7',
         'type': VERDICT_TYPE['failed'],
     },
     'runtime_error': {
         'name': VERDICT_NAME['runtime_error'],
-        'color': '#1a26c8',
         'type': VERDICT_TYPE['failed'],
     },
     'restricted_function': {
         'name': VERDICT_NAME['restricted_function'],
-        'color': '#008f81',
         'type': VERDICT_TYPE['failed'],
     },
     'compilation_error': {
         'name': VERDICT_NAME['compilation_error'],
-        'color': '#8b7400',
         'type': VERDICT_TYPE['failed'],
     },
     'system_error': {
         'name': VERDICT_NAME['system_error'],
-        'color': '#000000',
         'type': VERDICT_TYPE['failed'],
     },
     'waiting': {
         'name': VERDICT_NAME['waiting'],
-        'color': '#4100d9',
         'type': VERDICT_TYPE['running'],
     },
     'compiling': {
         'name': VERDICT_NAME['compiling'],
-        'color': '#5e19ff',
         'type': VERDICT_TYPE['running'],
     },
     'judging': {
         'name': VERDICT_NAME['judging'],
-        'color': '#844fff',
         'type': VERDICT_TYPE['running'],
     },
     'skipped': {
         'name': VERDICT_NAME['skipped'],
-        'color': '#9e9e9e',
         'type': VERDICT_TYPE['failed'],
     },
 }

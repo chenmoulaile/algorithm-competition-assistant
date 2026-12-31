@@ -477,7 +477,9 @@ problem reads/writes files`，两个文件名会按源码名预填（`add.cpp` �
 改完重新 Run 一次即可看到效果。
 
 `pch_enabled`（默认关闭）是另一个新设置：开启后第一次编译会先花几秒预编译
-`<bits/stdc++.h>`，之后每次编译的编译时间约降到一半以下。
+`<bits/stdc++.h>`（GCC 生成 `.gch`，Clang 生成 `.pch` 并用 `-include-pch` 加载），
+之后每次编译的编译时间约降到一半以下。编译器不带 `<bits/stdc++.h>` 时（例如 macOS
+上 Apple Clang 配 libc++），会自动改用一组可移植的标准 C++ 头文件预编译。
 
 ## 界面语言
 

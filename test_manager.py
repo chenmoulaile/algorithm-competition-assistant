@@ -157,7 +157,7 @@ class CphTestManagerCommand(CphRunMixin, CphPanelMixin, CphActionsMixin, CphDeta
 			load_session=False, region=None, frame_id=None, data=None, id=None, dir=1,
 			time_limit_ms=None, memory_limit_mb=None,
 			run_all=False, run_failed=False, force_compile=False, part=None,
-			parallel=False, answers=None, original=None):
+			parallel=False, answers=None, original=None, manual=True):
 
 		v = self.view
 
@@ -227,7 +227,7 @@ class CphTestManagerCommand(CphRunMixin, CphPanelMixin, CphActionsMixin, CphDeta
 				print('[Algorithm Competition Assistant] process terminating error')
 
 		elif action == 'new_test':
-			self.new_test(edit)
+			self.new_test(edit, manual=manual)
 
 		elif action == 'delete_tests':
 			self.delete_tests(edit)

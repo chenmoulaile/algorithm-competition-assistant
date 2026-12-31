@@ -2,7 +2,7 @@
 
 Repository: https://github.com/chenmoulaile/algorithm-competition-assistant
 Channel entry: `repository/a.json`
-Submitted at: v2.4.11. Current version: v3.0.7.
+Submitted at: v2.4.11. Current version: v6.0.0.
 
 This file records what a reviewer needs to know about the package layout, what has been
 checked against the review guidelines, and how a release is published. User-facing changes
@@ -43,7 +43,9 @@ Checked against the Package Control review guidelines, and enforced by tests whe
 - [x] No root-level plugin imports; `__init__.py` is comment-only; one entry point.
 - [x] Every shipped key binding has a `context`; code-file bindings also honour
       `enable_keybindings`.
-- [x] No `package-metadata.json`, no `.no-sublime-package`.
+- [x] No `package-metadata.json` committed to the repository, no `.no-sublime-package`.
+      `tools/package.py` writes `package-metadata.json` into the `.sublime-package` zip it
+      builds (the same file Package Control writes on install); it is not tracked in git.
 - [x] Every subpackage has `__init__.py`, so a zip install loads them.
 - [x] Resources load from inside a `.sublime-package` (no `open()` on package files).
 - [x] `messages.json` and `messages/install.txt` are present; every key is `install` or a
@@ -51,16 +53,20 @@ Checked against the Package Control review guidelines, and enforced by tests whe
 - [x] Commands appear in the command palette and in `Main.sublime-menu`.
 - [x] Settings and key bindings open through `edit_settings` in a split view.
 - [x] Settings changes need no package reload (`Settings.add_on_change`).
-- [x] The code runs on the Python 3.3 plugin host; `tests/check_py33.py` checks for f-strings,
-      `subprocess.run`, `Popen(encoding=...)` and similar.
+- [x] The code runs on both plugin hosts selected by `.python-version` (`3.8`): Python 3.8
+      on builds 4050-4204 and Python 3.14 on builds 4205+. `tests/check_py38.py` checks
+      Python 3.8 grammar (`ast.parse(feature_version=(3, 8))`), runs `compile(..., 'exec')`
+      for symbol-table errors, and rejects stdlib APIs missing on 3.8 or removed on 3.14.
 - [x] Nothing writes the user's settings file from a background callback.
 - [x] `subprocess.Popen` calls pass `startupinfo` on Windows, so no console window flashes.
 - [x] `tests/`, `.github/` and development documents are excluded from the package.
 - [x] README and LICENSE ship with the package.
 
-Current test status: `python tests/run_tests.py` reports 1169 checks, 0 failures. The suite
-uses a fake `sublime` module; CI runs it on Linux (3.9 and 3.12), Windows and macOS, plus
-`check_py33.py`, `check_messages.py`, `check_import_dir.py` and `check_perf.py`.
+Current test status: `python tests/run_tests.py` reports 1379 checks on Windows (1381 on
+POSIX, which adds two process-group checks), 0 failures. The suite uses a fake `sublime`
+module; CI (`.github/workflows/tests.yml`) runs it on ubuntu-24.04 (Python 3.9, 3.12, 3.14),
+windows-latest (3.12) and macos-latest (3.12), plus `check_py38.py`, `check_messages.py`,
+`check_import_dir.py`, `check_perf.py` and `python -m compileall -q .`.
 
 ## Paths and the two install layouts
 
@@ -142,7 +148,7 @@ The order matters:
    `messages.json`. `tests/check_messages.py` fails if the three disagree.
 2. Commit and push.
 3. Tag the commit and push the tag: `git tag vX.Y.Z <sha> && git push origin vX.Y.Z`, or
-   `gh release create`. The tag must parse as a version, for example `v3.0.7`.
+   `gh release create`. The tag must parse as a version, for example `v6.0.0`.
 
 packagecontrol.io needs one crawl before the channel lists the version (the "Last Seen" field
 on the package page is that crawl). After that, users get it through

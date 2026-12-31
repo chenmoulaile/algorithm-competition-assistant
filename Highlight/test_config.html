@@ -1,24 +1,3 @@
-<div class="panel" style="padding: 2px 4px; background-color: {row_bg};">
-	<a class="test {test_type}" href="test-click" style="color: color(var(--foreground)); padding: 0px; margin-right: 8px;">
-		<span class="verdict-badge {verdict_class}" style="background-color: {verdict_bg}; color: {verdict_fg}; padding: 1px 5px; margin-right: 6px; font-weight: bold;">{verdict_short}</span>
-		{test_label} {test_id}
-	</a>
-
-	<a class="config" style="padding: 0px; margin-right: 10px; color: {time_color};">
-		<i class="runtime-info" style="font-style: normal">{runtime}</i>
-	</a>
-
-	<a class="config" style="display: {memory_display}; padding: 0px; margin-right: 10px; color: {mem_color};">
-		<i class="memory-info" style="font-style: normal">{memory}</i>
-	</a>
-
-	<a class="config config-action" href="test-edit" style="color: color(var(--foreground) alpha(0.50)); padding: 0px; margin-right: 8px;">{edit_label}</a>
-
-	<a class="config config-run" href="test-run" style="color: color(var(--foreground) alpha(0.85)); padding: 0px; margin-right: 8px;">{run_label}</a>
-
-	<a class="config config-detail" href="test-detail" style="color: color(var(--foreground) alpha(0.50)); padding: 0px; margin-right: 8px;">{detail_label}</a>
-
-	<a class="config config-jump" style="display: {rejump_display}; color: var(--redish); padding: 0px; margin-right: 8px;" href="test-jump" title="{rejump_title}">{rejump_label}</a>
-
-	<div style="display: {diff_display}; color: var(--redish); padding: 0px;">{diff_hint}</div>
+<div class="panel" style="background-color: {row_bg}; border-radius: 4px;">
+	<a class="test {test_type}" href="test-click" style="color: color(var(--foreground));"><span class="verdict-badge {verdict_class}">{verdict_short}</span>&nbsp;<span>{test_label}&nbsp;{test_id}</span>{test_id_pad}</a> <span class="metric-value runtime-info" style="color: {time_color};">{runtime}</span><span class="metric-limit" style="color: color(var(--foreground) alpha(0.6));">{time_ref}</span><span class="metric-value memory-info" style="display: {memory_display}; color: {mem_color};">{memory}</span><span class="metric-limit" style="display: {memory_display}; color: color(var(--foreground) alpha(0.6));">{memory_ref}</span><a class="config config-action" href="test-edit" style="color: color(var(--foreground) alpha(0.85));">{edit_label}</a> <a class="config config-run" href="test-run" style="color: color(var(--foreground));">{run_label}</a> <a class="config config-detail" href="test-detail" style="color: color(var(--foreground) alpha(0.85));">{detail_label}</a> <a class="config config-jump" style="display: {rejump_display}; color: var(--redish);" href="test-jump" title="{rejump_title}">{rejump_label}</a> <span class="diff-hint" style="display: {diff_display}; color: var(--redish);">&nbsp;{diff_hint}</span>
 </div>

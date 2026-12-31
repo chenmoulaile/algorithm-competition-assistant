@@ -26,7 +26,7 @@ the kernel applies apply_output_limit() to every path. The optional
 no production path passes it; see docs/REFACTOR_SPEC.md sec 2.
 """
 
-from .cph_verdict import (get_verdict, get_verdict_for_answers,
+from .cph_verdict import (get_verdict, get_verdict_by_code, get_verdict_for_answers,
                           apply_output_limit, looks_like_crash,
                           is_crash_exit_code)
 from .cph_checker import EXIT_CODES
@@ -94,49 +94,47 @@ def judge(rtcode, runtime, time_limit_ms=None, memory_limit_mb=None,
 def judge_interactive(interactor_code, solution_rtcode, cancelled=False,
                       timed_out=False, memory_used_mb=None,
                       memory_limit_mb=None, solution_stderr='',
-                      solution_stdout='', output_capped=False):
+                      solution_stdout='', output_capped=False,
+                      runtime=None, time_limit_ms=None):
     """Verdict for the interactive path (interactor exit code decides).
 
-    The objective rules come first, in get_verdict_by_code's order:
+    Objective rules run first through get_verdict_by_code itself, in its exact
+    order (137/124/142 clues -> non-zero exit RE -> measured TLE -> measured
+    MLE -> stderr crash text). Only when the solution has no objective failure
+    does the interactor exit code supply AC/WA/PE/PC; output truncation turns
+    those into OLE via apply_output_limit.
 
-    1. cancelled -> SK
-    2. timed out -> TLE (RE on a crash signature)
-    3. solution exit code != 0 -> RE (137 + measured memory overrun -> MLE)
-    4. measured memory over the limit -> MLE
-    5. crash text on the solution's stderr -> RE
-    6. interactor exit code: testlib convention (0 AC, 1 WA, 2 PE, 3 FAIL,
-       7 PC); a negative code or an NTSTATUS crash value -> RE.
-
-    The solution's stdout is the legitimate dialogue of the protocol and is
-    never treated as a crash signature (only stderr is).
+    If the interactor already judged and exited while the solution lingered
+    past the interactor grace (solution_rtcode is None), the interactor's
+    verdict is kept (v5.1 policy) and run_case reaps the solution in finally.
+    The solution's stdout is protocol dialogue, so it is never scanned as a
+    crash signature (only stderr is; separate stderr is forced here).
     """
     if cancelled:
         return stopped()
     if timed_out:
-        return timeout(solution_stderr, solution_stdout)
-    if solution_rtcode is not None and solution_rtcode != 0:
-        # Same clue rule as get_verdict_by_code: 137 means MLE only when the
-        # measured memory is actually over the limit.
-        if (solution_rtcode == 137 and memory_limit_mb and memory_used_mb
-                and float(memory_used_mb) > float(memory_limit_mb)):
-            return get_verdict('memory_limit_exceed')
-        return get_verdict('runtime_error')
-    if (memory_limit_mb and memory_used_mb is not None
-            and float(memory_used_mb) > float(memory_limit_mb)):
-        return get_verdict('memory_limit_exceed')
-    if solution_stderr and looks_like_crash(solution_stderr):
-        return get_verdict('runtime_error')
+        return timeout(solution_stderr, '')
+    if solution_rtcode is not None:
+        obj = get_verdict_by_code(
+            rtcode=solution_rtcode, runtime=runtime or 0,
+            time_limit_ms=time_limit_ms, memory_limit_mb=memory_limit_mb,
+            stderr=solution_stderr or '', stdout='',
+            expected_output='__cph_interactive_obj__',
+            ignore_error=True, memory_used_mb=memory_used_mb)
+        if obj and obj.get('name') in ('RE', 'TLE', 'MLE'):
+            return obj
     if interactor_code is None:
-        return get_verdict('unknown_error')
+        return apply_output_limit(get_verdict('unknown_error'), output_capped)
     try:
         code = int(interactor_code)
     except (TypeError, ValueError):
-        return get_verdict('unknown_error')
+        return apply_output_limit(get_verdict('unknown_error'), output_capped)
     if code < 0:
-        return get_verdict('runtime_error')
-    name = EXIT_CODES.get(code)
-    if name is None:
-        name = 'runtime_error' if is_crash_exit_code(code) else 'unknown_error'
+        name = 'runtime_error'
+    else:
+        name = EXIT_CODES.get(code)
+        if name is None:
+            name = 'runtime_error' if is_crash_exit_code(code) else 'unknown_error'
     return apply_output_limit(get_verdict(name), output_capped)
 
 

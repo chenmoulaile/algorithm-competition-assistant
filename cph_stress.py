@@ -888,6 +888,8 @@ def _lang_entry(file):
         .get('run_settings') or []
     ext = os.path.splitext(file)[1][1:]
     for entry in run_settings:
+        if not isinstance(entry, dict):
+            continue
         if ext in (entry.get('extensions') or []):
             return entry
     return None
@@ -1068,40 +1070,7 @@ def _track_proc(sess, proc):
 
 def _kill_tree(proc):
     """Kill a stress child and every process in its isolated process group."""
-    try:
-        pid = proc.pid
-    except Exception:
-        return
-    if pid is None:
-        return
-    if sublime.platform() == 'windows':
-        # taskkill addresses a PID, so never target it after the leader exited.
-        try:
-            if proc.poll() is not None:
-                return
-        except Exception:
-            pass
-        try:
-            killer = subprocess.Popen(
-                ['taskkill', '/F', '/T', '/PID', str(pid)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                startupinfo=cph_proc.hidden_startupinfo())
-            killer.wait(timeout=3)
-            return
-        except Exception:
-            pass
-    else:
-        # A shell can exit while a descendant in its process group keeps
-        # running. poll() on the leader is not a reliable group-liveness test.
-        try:
-            os.killpg(pid, signal.SIGKILL)
-            return
-        except Exception:
-            pass
-    try:
-        proc.kill()
-    except Exception:
-        pass
+    cph_proc.kill_tree(proc)
 
 
 def _capture_limit():
@@ -1208,15 +1177,10 @@ def _communicate_abortable(proc, data, timeout, abort, sess=None):
     timed_out = False
     aborted = False
     while True:
-        try:
-            # wait(timeout) returns the instant the child dies; the old
-            # poll() + sleep(0.02) kept every round alive ~10-20 ms per
-            # process past its real exit (three programs per round, so
-            # ~30-60 s of pure sleep over a 1000-round session).
-            proc.wait(timeout=0.05)
+        # poll_proc reaps via wait4 on POSIX (capturing rusage peak RSS);
+        # returns as soon as the child exits, never after a sleep quantum.
+        if cph_proc.poll_proc(proc) is not None:
             break
-        except subprocess.TimeoutExpired:
-            pass
         if abort is not None and abort():
             aborted = True
             _kill_tree(proc)
@@ -1225,6 +1189,11 @@ def _communicate_abortable(proc, data, timeout, abort, sess=None):
             timed_out = True
             _kill_tree(proc)
             break
+        time.sleep(0.005)
+    # A shell/leader can exit while a background child in its own session
+    # still holds stdout/stderr open. Clean our recorded session group first
+    # so the drain threads see real EOF before we join and read their sinks.
+    cph_proc.cleanup_session(proc)
     for th in threads:
         th.join(timeout=2)
     if feeder is not None:
@@ -1233,6 +1202,16 @@ def _communicate_abortable(proc, data, timeout, abort, sess=None):
         raise subprocess.TimeoutExpired(getattr(proc, 'args', ''), timeout)
     if aborted:
         raise _Aborted()
+    if any(th.is_alive() for th in threads):
+        # Never join() bytes from a list a live reader thread is still
+        # appending to (B-12). Kill the group again and refuse to compare
+        # a buffer whose producer is still running.
+        _kill_tree(proc)
+        cph_proc.cleanup_session(proc)
+        for th in threads:
+            th.join(timeout=1)
+        if any(th.is_alive() for th in threads):
+            raise subprocess.TimeoutExpired(getattr(proc, 'args', ''), timeout)
     return b''.join(out_parts), b''.join(err_parts)
 
 
@@ -1272,6 +1251,10 @@ def _popen_capture(cmd, cwd, input_text=None, shell=False, timeout=30, env=None,
     # real peak; the value lands on the session for the round's judge.
     sampler = None
     if sess is not None:
+        # Clear previous-round leftovers so a failed sampler/spawn can never
+        # report the previous program's peak or truncation flag.
+        sess['last_memory_mb'] = None
+        sess.pop('capture_truncated', None)
         try:
             from .Modules.memprobe import MemorySampler, bytes_to_mb
             sampler = MemorySampler(proc.pid)
@@ -1283,12 +1266,19 @@ def _popen_capture(cmd, cwd, input_text=None, shell=False, timeout=30, env=None,
     finally:
         if sess is not None:
             sess['current_proc'] = None
-        if sampler is not None:
+            peak = 0
+            if sampler is not None:
+                try:
+                    peak = sampler.stop() or 0
+                except Exception:
+                    peak = 0
+            # Exact wait4 rusage peak (POSIX) + live samples / Windows peak.
+            best = max(int(peak or 0), cph_proc.peak_rss_bytes(proc))
             try:
-                peak = sampler.stop()
-                sess['last_memory_mb'] = bytes_to_mb(peak) if peak else None
+                from .Modules.memprobe import bytes_to_mb
+                sess['last_memory_mb'] = bytes_to_mb(best) if best else None
             except Exception:
-                pass
+                sess['last_memory_mb'] = (float(best) / 1048576.0) if best else None
     # Use the same utf-8 -> console-codepage fallback as the run and checker
     # paths: a Chinese Windows generator printing GBK used to become
     # replacement chars here, and the bytes saved as the "correct" sample
@@ -1734,6 +1724,25 @@ def _stress_round_compare(sess, ctx, round_count, data, state):
     std_err = data['std_err']
     state['compared'] += 1
     checker_msg = ''
+    # Single judge kernel first: an MLE must be reported as MLE even when an
+    # SPJ checker is configured (a checker never sees the memory measurement).
+    _entry = _lang_entry(user_file) or {}
+    _mem_lim = _entry.get('memory_limit_mb')
+    _verdict = cph_judge.judge(
+        rtcode=ret1, runtime=0, time_limit_ms=None,
+        memory_limit_mb=_mem_lim,
+        stderr=user_err, stdout=user_out,
+        expected_outputs=[std_out],
+        memory_used_mb=user_memory_mb,
+        float_tolerance=float_tol, regard_pe_as_ac=True)
+    if _verdict['name'] == 'MLE':
+        _msg = t('stress_user_mle', round=round_count,
+                 used=('%.1f' % user_memory_mb) if user_memory_mb is not None else '?',
+                 limit=_mem_lim)
+        sublime.set_timeout(
+            lambda m=_msg: _append_stress(
+                sess, '\n[Algorithm Competition Assistant] ' + m + '\n'), 0)
+        return True
     if checker_exe is not None:
         # Both answers can be valid: let the checker decide. One
         # scratch directory for the whole session: every round used
@@ -1771,32 +1780,8 @@ def _stress_round_compare(sess, ctx, round_count, data, state):
             _stop_stress(sess)
             return True
     else:
-        # Single judge kernel (docs/REFACTOR_SPEC.md sec 2): the same
-        # rules as serial/parallel/interactive. PE counts as AC
-        # (a whitespace-only difference is not a counterexample) and
-        # the configured float tolerance applies. time_limit_ms is
-        # left None: the loop enforces its own limit by killing the
-        # round (tle1 -> continue above); wall-clock around the call
-        # would bill process spawn to the program.
-        _entry = _lang_entry(user_file) or {}
-        _verdict = cph_judge.judge(
-            rtcode=ret1, runtime=0, time_limit_ms=None,
-            memory_limit_mb=_entry.get('memory_limit_mb'),
-            stderr=user_err, stdout=user_out,
-            expected_outputs=[std_out],
-            memory_used_mb=user_memory_mb,
-            float_tolerance=float_tol, regard_pe_as_ac=True)
+        # Non-MLE kernel result computed above; PE is AC for stress comparison.
         is_diff = _verdict['name'] != 'AC'
-        if _verdict['name'] == 'MLE':
-            _used = user_memory_mb
-            _lim = _entry.get('memory_limit_mb')
-            _msg = t('stress_user_mle', round=round_count,
-                      used=('%.1f' % _used) if _used is not None else '?',
-                      limit=_lim)
-            sublime.set_timeout(
-                lambda m=_msg: _append_stress(
-                    sess, '\n[Algorithm Competition Assistant] ' + m + '\n'), 0)
-            return True
 
     if is_diff:
         sess['last_diff'] = {
@@ -1820,7 +1805,7 @@ def _run_stress_loop(sess):
     gen_file = sess['generator_file']
     time_limit = sess['time_limit']
     max_rounds = sess['max_rounds']
-    wall_start = time.time()
+    wall_start = time.monotonic()
     sess['build_seq'] = 0
     sess['build_root'] = None
     try:
@@ -1853,7 +1838,7 @@ def _run_stress_loop(sess):
                 sublime.set_timeout(
                     lambda: _append_stress(sess, '\n[Algorithm Competition Assistant] ' + t('process_terminated') + ' at round %d\n' % round_count), 0)
                 break
-            if wall_limit > 0 and time.time() - wall_start >= wall_limit:
+            if wall_limit > 0 and time.monotonic() - wall_start >= wall_limit:
                 # A run that is still going after this long is not going to
                 # finish any time soon; say so instead of hanging.
                 sublime.set_timeout(
@@ -1908,7 +1893,7 @@ def _run_stress_loop(sess):
             ), 0)
         # Always say the run is over: a panel that just stopped growing is
         # what "it never ends" looked like.
-        elapsed = time.time() - wall_start
+        elapsed = time.monotonic() - wall_start
         sublime.set_timeout(
             lambda e=elapsed: _append_stress(sess, 
                 '\n[Algorithm Competition Assistant] ' + t('stress_finished', seconds='%.1f' % e) + '\n'

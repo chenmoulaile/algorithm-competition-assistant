@@ -18,6 +18,7 @@ import tempfile
 import threading
 
 from .cph_locks import LockedDict, LockedSet
+from . import cph_store
 
 from .cph_i18n import t
 
@@ -72,6 +73,20 @@ run_supported_exts = set()
 #: same `<name>__tests` files; without this a merge could read a half-written
 #: file, and two writers could interleave into one truncated document.
 _tests_lock = threading.RLock()
+_sidecar_lock = threading.RLock()
+
+
+def _write_sidecar_json(path, value, what):
+	"""Atomically write a UTF-8 sidecar; record and report failure on error."""
+	try:
+		payload = sublime.encode_value(value, True)
+		ok = cph_store.atomic_write_text(path, payload, prefix='.cph-side-')
+		if not ok:
+			raise OSError('atomic replace failed')
+		return True
+	except Exception as e:
+		_note_io_error('write', path, e, what=what)
+		return False
 
 
 def tests_lock():
@@ -86,17 +101,12 @@ def _decode_text(raw):
 	it in made sublime.decode_value fail and the sample list silently came
 	back empty (0 tests -> placeholder -> P0-1 hang).
 	"""
-	if isinstance(raw, bytes):
-		raw = raw.decode('utf-8')
-	if raw and raw[0] == u'\ufeff':
-		return raw[1:]
-	return raw
+	return cph_store.decode_utf8(raw)
 
 
 def read_text_file(path):
-	"""Read an UTF-8 text file with the BOM stripped."""
-	with open(path, 'r', encoding='utf-8') as f:
-		return _decode_text(f.read())
+	"""Read a strict UTF-8 text file with a leading BOM stripped."""
+	return cph_store.read_text(path)
 
 
 def read_json_file(path, default=None):
@@ -208,13 +218,8 @@ def set_stress_files(file, std_file, generator_file):
 		return
 	_stress_files[file] = {'std_file': std_file or '', 'generator_file': generator_file or ''}
 	path = _stress_files_path(file, create=True)
-	if not path:
-		return
-	try:
-		with open(path, 'w', encoding='utf-8') as f:
-			f.write(sublime.encode_value(_stress_files[file], True))
-	except Exception as e:
-		_note_io_error('write', path, e, what='the std/gen pairing')
+	if path:
+		_write_sidecar_json(path, _stress_files[file], 'the std/gen pairing')
 
 
 def usable_program(path):
@@ -244,8 +249,7 @@ def get_stress_files(file):
 		entry = None
 		if path and os.path.exists(path):
 			try:
-				with open(path, 'r', encoding='utf-8') as f:
-					data = sublime.decode_value(f.read().strip())
+				data = sublime.decode_value(read_text_file(path).strip())
 				if isinstance(data, dict):
 					entry = data
 			except Exception:
@@ -288,13 +292,8 @@ def set_remembered_std(file, std):
 		return
 	_remembered_std[file] = std
 	path = _remembered_std_path(file, create=True)
-	if not path:
-		return
-	try:
-		with open(path, 'w', encoding='utf-8') as f:
-			f.write(sublime.encode_value({'std': std}, True))
-	except Exception as e:
-		_note_io_error('write', path, e, what='the remembered -std')
+	if path:
+		_write_sidecar_json(path, {'std': std}, 'the remembered -std')
 
 
 def get_remembered_std(file):
@@ -308,8 +307,7 @@ def get_remembered_std(file):
 	if not path or not os.path.exists(path):
 		return None
 	try:
-		with open(path, 'r', encoding='utf-8') as f:
-			data = sublime.decode_value(f.read().strip())
+		data = sublime.decode_value(read_text_file(path).strip())
 	except Exception:
 		return None
 	if isinstance(data, dict) and data.get('std'):
@@ -373,21 +371,17 @@ def record_runtime(file_name, index, runtime_ms):
 	if runtime_ms < 0:
 		return
 	key = str(int(index))
-	history = dict(_runtime_hist.get(file_name) or _read_hist_file(file_name))
-	runs = history.get(key) or []
-	if not isinstance(runs, list):
-		runs = []
-	runs.append(runtime_ms)
-	history[key] = runs[-_RUNTIME_KEEP:]
-	_runtime_hist[file_name] = history
-	path = get_hist_file_path(file_name, create=True)
-	if not path:
-		return
-	try:
-		with open(path, 'w', encoding='utf-8') as f:
-			f.write(sublime.encode_value(history, True))
-	except Exception as e:
-		_note_io_error('write', path, e, what='the runtime history')
+	with _sidecar_lock:
+		history = dict(_runtime_hist.get(file_name) or _read_hist_file(file_name))
+		runs = history.get(key) or []
+		if not isinstance(runs, list):
+			runs = []
+		runs.append(runtime_ms)
+		history[key] = runs[-_RUNTIME_KEEP:]
+		_runtime_hist[file_name] = history
+		path = get_hist_file_path(file_name, create=True)
+		if path:
+			_write_sidecar_json(path, history, 'the runtime history')
 
 
 def last_runtime(file_name, index):
@@ -532,14 +526,11 @@ def set_problem_io(file_name, mode, input_name=None, output_name=None):
 						 or not is_safe_io_filename(spec['output'])):
 		print('[Algorithm Competition Assistant] unsafe file-IO filename; using stdin mode')
 		spec = {'mode': 'stdin', 'input': '', 'output': ''}
-	_problem_io[file_name] = spec
-	path = get_io_file_path(file_name, create=True)
-	if path:
-		try:
-			with open(path, 'w', encoding='utf-8') as f:
-				f.write(sublime.encode_value(spec, True))
-		except Exception as e:
-			_note_io_error('write', path, e, what='the file-IO settings')
+	with _sidecar_lock:
+		_problem_io[file_name] = spec
+		path = get_io_file_path(file_name, create=True)
+		if path:
+			_write_sidecar_json(path, spec, 'the file-IO settings')
 	return spec
 
 
@@ -570,13 +561,8 @@ def _write_limits_file(file_name, limits):
 	if limits.get('time_limit_ms') is None and limits.get('memory_limit_mb') is None:
 		return
 	path = get_limits_file_path(file_name)
-	if not path:
-		return
-	try:
-		with open(path, 'w', encoding='utf-8') as f:
-			f.write(sublime.encode_value(limits, True))
-	except Exception as e:
-		_note_io_error('write', path, e, what='the problem limits')
+	if path:
+		_write_sidecar_json(path, limits, 'the problem limits')
 
 
 def set_problem_limits(file_name, time_limit_ms, memory_limit_mb):
@@ -587,17 +573,18 @@ def set_problem_limits(file_name, time_limit_ms, memory_limit_mb):
 	"""
 	if not file_name:
 		return
-	old = _problem_limits.get(file_name) or _read_limits_file(file_name)
-	limits = {
-		'time_limit_ms': old.get('time_limit_ms'),
-		'memory_limit_mb': old.get('memory_limit_mb'),
-	}
-	if time_limit_ms is not None:
-		limits['time_limit_ms'] = time_limit_ms
-	if memory_limit_mb is not None:
-		limits['memory_limit_mb'] = memory_limit_mb
-	_problem_limits[file_name] = limits
-	_write_limits_file(file_name, limits)
+	with _sidecar_lock:
+		old = _problem_limits.get(file_name) or _read_limits_file(file_name)
+		limits = {
+			'time_limit_ms': old.get('time_limit_ms'),
+			'memory_limit_mb': old.get('memory_limit_mb'),
+		}
+		if time_limit_ms is not None:
+			limits['time_limit_ms'] = time_limit_ms
+		if memory_limit_mb is not None:
+			limits['memory_limit_mb'] = memory_limit_mb
+		_problem_limits[file_name] = limits
+		_write_limits_file(file_name, limits)
 
 
 def get_problem_limits(file_name):
@@ -677,17 +664,19 @@ def last_io_error(clear=False):
 	function return None on every `clear=True` call, which is exactly how a
 	failure report ends up reporting nothing.
 	"""
-	snapshot = dict(_last_io_error) if _last_io_error else None
-	if clear:
-		_last_io_error.clear()
-	return snapshot
+	with _last_io_error.transaction():
+		snapshot = _last_io_error.copy() if _last_io_error else None
+		if clear:
+			_last_io_error.clear()
+		return snapshot
 
 
 def _note_io_error(kind, target, reason, what='tests'):
-	_last_io_error['kind'] = kind
-	_last_io_error['what'] = what
-	_last_io_error['path'] = target or ''
-	_last_io_error['reason'] = str(reason)[:300]
+	with _last_io_error.transaction():
+		_last_io_error['kind'] = kind
+		_last_io_error['what'] = what
+		_last_io_error['path'] = target or ''
+		_last_io_error['reason'] = str(reason)[:300]
 	print('[Algorithm Competition Assistant] Failed to %s %s in %s: %s'
 	      % (kind, what, target, reason))
 
@@ -706,14 +695,11 @@ def notify_io_error(fallback, kind=None, always=False):
 	`kind` filters: a load site must not report an older write failure it
 	happened to leave in the slot, or the message blames the wrong operation.
 	"""
-	err = last_io_error()
-	if not err:
-		return ''
-	if kind and err.get('kind') != kind:
-		# Not this site's failure - leave it in the slot for the site that
-		# actually caused it instead of consuming someone else's error.
-		return ''
-	_last_io_error.clear()
+	with _last_io_error.transaction():
+		err = _last_io_error.copy() if _last_io_error else None
+		if not err or (kind and err.get('kind') != kind):
+			return ''
+		_last_io_error.clear()
 	reason = (err.get('reason') or '').strip() or t('io_reason_unknown')
 	target = err.get('path') or fallback
 	if err.get('kind') == 'read':
@@ -746,35 +732,52 @@ def load_all_tests(file):
 	merged = []
 
 	with _tests_lock:
+		# Only report errors produced by THIS load, never a stale slot left by
+		# an earlier .hist / .io read or another file.
+		with _last_io_error.transaction():
+			if _last_io_error.get('kind') == 'read':
+				_last_io_error.clear()
 		for p in all_paths:
 			if not os.path.exists(p):
 				continue
 			try:
 				content = read_text_file(p).strip()
-				if not content:
-					continue
-				data = sublime.decode_value(content)
-				if not isinstance(data, list):
-					continue
-				for test in data:
-					# Skip the empty placeholder here as well as in save_tests().
-					# Older versions wrote it, and it is enough for ONE stale copy
-					# to live in one of the other candidate files for the entry to
-					# be merged back on every reload - which is why an empty
-					# sample could not be deleted for good.
-					if not is_meaningful_test(test):
-						continue
-					key = (test.get('test', ''),
-						   tuple(sorted(test.get('correct_answers', []))))
-					if key in seen:
-						continue
-					seen.add(key)
-					merged.append(test)
 			except UnicodeDecodeError as e:
 				_note_io_error('read', p,
 					'not valid UTF-8 (re-save the file as UTF-8): %s' % e)
+				continue
 			except Exception as e:
 				_note_io_error('read', p, e)
+				continue
+			if not content:
+				continue
+			try:
+				data = sublime.decode_value(content)
+				if not isinstance(data, list):
+					raise ValueError('tests file root must be a JSON list')
+			except Exception as e:
+				# Preserve the original bytes before a later save can overwrite
+				# them: corrupt files may still be recoverable by hand.
+				backup = cph_store.preserve_corrupt(p, tag='corrupt')
+				reason = 'invalid tests JSON (%s)' % e
+				if backup:
+					reason += '; original backed up to %s' % backup
+				_note_io_error('read', p, reason)
+				continue
+			for test in data:
+				if not is_meaningful_test(test):
+					continue
+				answers = test.get('correct_answers', [])
+				if isinstance(answers, str):
+					answers = [answers]
+				try:
+					key = (test.get('test', ''), tuple(sorted(answers or [])))
+				except TypeError:
+					key = (test.get('test', ''), repr(answers))
+				if key in seen:
+					continue
+				seen.add(key)
+				merged.append(test)
 
 	return merged
 
@@ -833,32 +836,9 @@ def save_tests_async(file, tests, pretty=True, on_done=None):
 
 
 def _write_tests_atomic(target, payload):
-	"""Replace one tests file atomically.
-
-	`open(path, 'w')` truncates before the new bytes exist: a crash, a full
-	disk or a concurrent reader could see an empty/partial document and the
-	next load would silently drop the tests it could not parse. A temporary
-	file in the same directory + os.replace() makes readers see either the
-	old complete file or the new complete file.
-	"""
-	folder = os.path.dirname(target) or '.'
-	fd, tmp = tempfile.mkstemp(prefix='.cph-tests-', suffix='.tmp', dir=folder)
-	try:
-		with os.fdopen(fd, 'w', encoding='utf-8') as f:
-			f.write(payload)
-			f.flush()
-			try:
-				os.fsync(f.fileno())
-			except Exception:
-				pass
-		os.replace(tmp, target)
-		tmp = None
-	finally:
-		if tmp is not None:
-			try:
-				os.remove(tmp)
-			except Exception:
-				pass
+	"""Replace one tests file atomically with UTF-8 (no BOM). Raises on failure."""
+	if not cph_store.atomic_write_text(target, payload, prefix='.cph-tests-'):
+		raise OSError('atomic write failed for %s' % target)
 
 
 def _save_tests_impl(file, tests, pretty=True):
@@ -869,7 +849,8 @@ def _save_tests_impl(file, tests, pretty=True):
 	tests = [t for t in (tests or []) if is_meaningful_test(t)]
 
 	with _tests_lock:
-		_last_io_error.clear()
+		with _last_io_error.transaction():
+			_last_io_error.clear()
 		# Same choice the limits sidecar is keyed off, so the two always travel
 		# together (see primary_tests_path()).
 		target_path = primary_tests_path(file, create=True)

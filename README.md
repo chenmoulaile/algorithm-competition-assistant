@@ -381,8 +381,10 @@ features and differ only in appearance:
 Run the problem again to see the change.
 
 `pch_enabled` (off by default) is the other new setting: the first compile prebuilds
-`<bits/stdc++.h>`, which takes a few seconds once, and every later compile takes about
-half the time.
+`<bits/stdc++.h>` (GCC `.gch`, or `.pch` loaded via `-include-pch` on Clang), which takes
+a few seconds once, and every later compile takes about half the time. When the compiler
+does not ship `<bits/stdc++.h>` (for example Apple Clang with libc++ on macOS), it
+automatically prebuilds a portable set of standard C++ headers instead.
 
 ## Interface language
 

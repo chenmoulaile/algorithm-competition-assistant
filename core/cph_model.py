@@ -2,82 +2,64 @@
 
 Moved verbatim out of test_manager.py (docs/REFACTOR_SPEC.md sec 5.1)."""
 
-import sublime, sublime_plugin
+import sublime
 import os
-import re
-from sublime import Region, Phantom, PhantomSet
-from os import path
-from time import monotonic, sleep, time
+from sublime import Region, Phantom
+from time import monotonic, sleep
 import threading
 from collections import OrderedDict
-import hashlib
 
 from ..Modules.ProcessManager import ProcessManager
-from .cph_settings import package_name, get_settings, get_tests_paths, load_all_tests, save_tests, save_tests_async, is_run_supported_ext, get_problem_limits, notify_io_error, get_problem_io, record_runtime, last_io_error
-from .cph_target import visible as context_menu_visible
-from .cph_jump import (diagnostics as parse_diagnostics,
-							esc, links_html, one_link, set_targets,
-							jump_to_location,
-							handle_event as handle_jump_event)
-from .cph_build_mode import label as build_mode_label
-from .cph_views import (tag_run_view, tag_detail_view,
-							 detail_view_matches,
-							 views_owned_by, close_views)
-from .cph_std_ladder import reset as std_ladder_reset
-from .cph_calibrate import label as calibrate_label
-from .cph_parallel import run_batch as run_parallel_batch
+from .cph_settings import get_settings, get_problem_io
+from .cph_jump import esc
 from .cph_checker import (config as checker_config,
 							   executable as checker_executable,
 							   judge as checker_judge)
-from .cph_stats import record_run as stats_record_run
-from .cph_stats import take_save_error as stats_take_save_error
-from .cph_subtasks import (parse as subtask_parse,
-								evaluate as subtask_evaluate,
-								html as subtask_html)
-from .cph_interactive import (config as interactor_config,
-								   executable as interactor_executable,
-								   run_case as interactive_run_case)
 from .cph_resources import read_resource
-from .cph_text import truncate_utf8, utf8_len
+from .cph_text import utf8_len
 from ..Highlight.test_interface import (get_test_styles, is_classic,
                                      panel_theme)
-from .cph_verdict import (get_verdict, get_verdict_for_answers,
-							   get_verdict_by_name, build_line_diff,
-							   apply_output_limit,
-							   outputs_equal, find_crash_location,
-							   looks_like_crash)
-from .cph_judge import judge as judge_run
-from .cph_gdb_trace import names_source as _names_source_impl
+from .cph_verdict import get_verdict, get_verdict_by_name, outputs_equal
 from .cph_i18n import t, t_message
 
 from .cph_answers import _as_answer_list, _clean_newlines, _ordered_answers, _primary_answer
 from .cph_compile import remember_compile, should_skip_compile
-from .cph_render import _first_diff_hint, _label_prefixed, _large_sample_preview, _limits_for, _metric_color, _row_bg, _themed_verdict_text, _verdict_colors
+from .cph_render import (_first_diff_hint, _label_prefixed, _large_sample_preview,
+                         _limits_for, _limit_reference, _metric_color, _row_bg,
+                         _themed_verdict_text, _verdict_colors,
+                         metric_cell_fields, identity_pad_html)
 from .cph_panel import _INTERACTIVE_WAIT_LIMIT_S, _OUT_CHUNK, _TLE_KILL_GRACE_S, post_to_ui
-from .cph_text import clamp_output, clamp_output_with_len, utf8_len
-from .cph_text import clamp_output
+from .cph_text import clamp_output_with_len, utf8_len
 
 _ESCAPE_CACHE = OrderedDict()
 _ESCAPE_CACHE_LIMIT = 64
+_ESCAPE_CACHE_LOCK = threading.RLock()
 
 
 def escape_html(s):
-	"""Escape one preview/output string for minihtml, cached by content hash."""
+	"""Escape one preview/output string for minihtml, cached by content hash.
+
+	Thread-safe (detail rendering and pump callbacks can overlap) and checks
+	the original text on hit so a hash collision can never return wrong HTML.
+	"""
 	if not s:
 		return ''
-	key = hashlib.md5(s.encode('utf-8', 'replace')).digest()
-	cached = _ESCAPE_CACHE.get(key)
-	if cached is not None:
-		_ESCAPE_CACHE.move_to_end(key)
-		return cached
+	key = (len(s), hash(s))
+	with _ESCAPE_CACHE_LOCK:
+		cached = _ESCAPE_CACHE.get(key)
+		if cached is not None and cached[0] == s:
+			_ESCAPE_CACHE.move_to_end(key)
+			return cached[1]
 	text = s.replace('\r\n', '\n').replace('\r', '')
 	out = (text.replace('&', '&amp;')
-			   .replace('<', '&lt;')
-			   .replace('>', '&gt;')
-			   .replace('\n', '<br>'))
-	_ESCAPE_CACHE[key] = out
-	if len(_ESCAPE_CACHE) > _ESCAPE_CACHE_LIMIT:
-		_ESCAPE_CACHE.popitem(last=False)
+		   .replace('<', '&lt;')
+		   .replace('>', '&gt;')
+		   .replace('\n', '<br>'))
+	with _ESCAPE_CACHE_LOCK:
+		_ESCAPE_CACHE[key] = (s, out)
+		_ESCAPE_CACHE.move_to_end(key)
+		while len(_ESCAPE_CACHE) > _ESCAPE_CACHE_LIMIT:
+			_ESCAPE_CACHE.popitem(last=False)
 	return out
 
 
@@ -387,9 +369,25 @@ class Test(object):
 			vbg, vfg = _verdict_colors(verdict_name)
 			tl, ml = _limits_for(view)
 			hint = _first_diff_hint(self)
+			t_label = t('test_label')
+			use_aligned = (not is_classic()) and get_settings().get('panel_style', 'full') != 'classic'
+			rt_raw = _label_prefixed(self.get_nice_runtime(), 'time')
+			mem_raw = (_label_prefixed(self.get_nice_memory(), 'memory')
+					   if memory_display != 'none' else '')
+			if use_aligned:
+				cells = metric_cell_fields(
+					rt_raw, mem_raw, _limit_reference(tl, 'ms'), _limit_reference(ml, 'MB'))
+				rt_out, mem_out = cells['runtime'], cells['memory']
+				tref_out, mref_out = cells['time_ref'], cells['memory_ref']
+				id_pad = identity_pad_html(verdict_short, t_label, i + 1)
+			else:
+				rt_out, mem_out = rt_raw, memory_str
+				tref_out, mref_out, id_pad = '', '', ''
 			content = content.format(
 				test_id=i + 1,
-				runtime=_label_prefixed(self.get_nice_runtime(), 'time'),
+				test_id_pad=id_pad,
+				runtime=rt_out,
+				time_ref=tref_out,
 				verdict_class=verdict_class,
 				verdict_short=verdict_short,
 				verdict_bg=vbg,
@@ -401,14 +399,15 @@ class Test(object):
 				diff_hint=esc(hint),
 				test_type=test_type,
 				memory_display=memory_display,
-				memory=memory_str,
+				memory=mem_out,
+				memory_ref=mref_out,
 				rejump_display=rejump_display,
 				rejump_label=rejump_label,
 				rejump_title=rejump_title,
 				edit_label=t('edit'),
 				run_label=t('run'),
 				detail_label=t('detail'),
-				test_label=t('test_label'),
+				test_label=t_label,
 			)
 			content = styles + content
 			self._config_cache = (sig, content)
@@ -916,13 +915,12 @@ class Tester(object):
 			limit_ms = proc.get_time_limit_ms()
 		except Exception:
 			limit_ms = None
-		if limit_ms:
-			watchdog = threading.Thread(
-				target=self.__tle_watchdog,
-				args=(gen, limit_ms)
-			)
-			watchdog.daemon = True
-			watchdog.start()
+		watchdog = threading.Thread(
+			target=self.__tle_watchdog,
+			args=(gen, limit_ms)
+		)
+		watchdog.daemon = True
+		watchdog.start()
 		files_io = bool(getattr(proc, 'is_io_files', lambda: False)())
 		try:
 			while proc.is_stopped() is None:
@@ -1044,66 +1042,82 @@ class Tester(object):
 			print('[Algorithm Competition Assistant] memory sampling failed: %s' % e)
 		self.__on_stop(proc.is_stopped(), runtime, gen=gen)
 
+	def _watchdog_wait(self, proc, seconds):
+		"""wait(timeout=...) rather than blind pipe polling; bounded slices.
+
+		Slices are capped at 0.1s so user input arriving mid-wait (which removes
+		the paste grace) or a generation change is noticed promptly. Duck-typed
+		managers without wait_for_exit fall back to a short sleep + is_stopped().
+		"""
+		seconds = max(0.0, float(seconds))
+		waiter = getattr(proc, 'wait_for_exit', None)
+		if callable(waiter):
+			try:
+				return waiter(min(seconds, 0.1)) is not None
+			except Exception:
+				pass
+		sleep(min(0.01, seconds))
+		return proc.is_stopped() is not None
+
+	@staticmethod
+	def _watchdog_terminate(proc):
+		try:
+			proc.terminate()
+		except Exception as e:
+			print('[Algorithm Competition Assistant] TLE kill failed: %s' % e)
+
 	def __tle_watchdog(self, gen, limit_ms):
-		limit_s = float(limit_ms) / 1000.0
+		limit_s = (float(limit_ms) / 1000.0) if limit_ms else None
 		proc = self.process_manager
+		kill_since = None
+		last_kill_try = 0.0
+		kill_warned = False
+		no_clock_warned = False
 		while True:
 			if gen != self._active_gen:
-				# a newer run replaced this one: never touch it
 				return
-			_rc = proc.is_stopped()
-			if _rc is not None:
+			if proc.is_stopped() is not None:
 				return
 			now = monotonic()
 			start_time = self._clock_start
-			if start_time is None:
-				# Defensive: a spawned process that somehow has no clock
-				# start used to make this watchdog spin forever (a
-				# placeholder stuck on cin was never killed). Treat it as
-				# a timeout right away instead of silently idling.
+			no_clock = start_time is None
+			if no_clock and not no_clock_warned:
+				no_clock_warned = True
 				print('[Algorithm Competition Assistant] watchdog: missing clock '
 					  'start for a live process, forcing TLE')
-				self.tle_killed = True
-				try:
-					proc.terminate()
-				except Exception as e:
-					print('[Algorithm Competition Assistant] TLE kill failed: %s' % e)
 				sublime.status_message('[Algorithm Competition Assistant] '
-									   + t('process_kill_failed'))
-				return
-			# A run still waiting for the user's paste (placeholder, no
-			# input yet) is not judged at the bare limit: the user needs
-			# time to copy the sample. It still gets a ceiling, so a
-			# program blocked on cin with an empty sample always ends.
+									   + t('watchdog_no_clock'))
+			# An unfed manual-paste placeholder gets the interactive waiting
+			# ceiling (independent of the judge limit); once input is complete
+			# (stdin closed) or pasted, the plain limit applies from spawn.
 			effective = limit_s
 			if not getattr(self, '_run_has_input', False):
-				effective = max(limit_s, _INTERACTIVE_WAIT_LIMIT_S)
-			wait_start = start_time
-			if now - wait_start >= effective + _TLE_KILL_GRACE_S:
+				effective = _INTERACTIVE_WAIT_LIMIT_S if limit_s is None else max(
+					limit_s, _INTERACTIVE_WAIT_LIMIT_S)
+			overdue = (no_clock or (effective is not None and start_time is not None
+					   and now - start_time >= effective + _TLE_KILL_GRACE_S))
+			if overdue and kill_since is None:
+				kill_since = now
+				last_kill_try = now
 				self.tle_killed = True
-				try:
-					proc.terminate()
-				except Exception as e:
-					# The watchdog is the only thing standing between a dead
-					# loop and a panel that hangs forever. If the kill itself
-					# failed, the user must see that the program is still
-					# running rather than waiting on a verdict that will
-					# never arrive.
-					print('[Algorithm Competition Assistant] TLE kill failed: %s' % e)
-					sublime.status_message('[Algorithm Competition Assistant] '
-										   + t('process_kill_failed'))
+				self._watchdog_terminate(proc)
+			elif kill_since is not None and proc.is_stopped() is None:
+				# Never abandon a RUNNING panel after one failed kill: retry
+				# within a bounded escalation window, then warn once.
+				if now - last_kill_try >= 0.1 and now - kill_since < 0.4:
+					last_kill_try = now
+					self._watchdog_terminate(proc)
+				if now - kill_since >= 0.4:
+					if not kill_warned:
+						kill_warned = True
+						sublime.status_message('[Algorithm Competition Assistant] '
+											   + t('process_kill_failed'))
+					return
+			remaining = 0.05
+			if kill_since is None and effective is not None and start_time is not None:
+				remaining = (effective + _TLE_KILL_GRACE_S) - (now - start_time)
+			if self._watchdog_wait(proc, remaining):
 				return
-			if self.tle_killed:
-				# terminate() did not stop the process on this pass (or the
-				# manager is a stand-in); keep checking instead of killing
-				# again on every tick.
-				sleep(0.05)
-				continue
-			remaining = (effective + _TLE_KILL_GRACE_S) - (now - wait_start)
-			if remaining > 0:
-				sleep(min(0.05, remaining))
-			else:
-				sleep(0.01)
 
 	def insert(self, s, call_on_insert=False):
 		if getattr(self, 'batch_active', False):
@@ -1207,10 +1221,11 @@ class Tester(object):
 		# "Waiting for input" is now a pause applied in the watchdog (extra
 		# grace), not a reason for the watchdog to stop working.
 		self._clock_start = self._spawn_moment()
-		# The program saw a complete sample (not a placeholder waiting for
-		# the user): its time limit is the plain limit from this instant.
-		self._run_has_input = bool(files_io or (input_text and input_text.strip()))
+		# Input is complete whenever stdin is closed (even an empty file on a
+		# 0-test source): only an explicitly manual-paste placeholder leaves
+		# stdin open and gets the interactive waiting ceiling.
 		awaiting = self.awaiting_input
+		self._run_has_input = bool(files_io or not awaiting)
 
 		def feed(text=input_text, files=files_io, awaiting=awaiting):
 			try:
@@ -1239,7 +1254,7 @@ class Tester(object):
 			feed()
 		post_to_ui(lambda: self.on_insert(input_text, epoch=self.epoch))
 
-	def next_test(self, tie_pos, cb):
+	def next_test(self, tie_pos, cb, manual=True):
 		n = self.test_iter
 		tests = self.tests
 		prog_out = self.prog_out
@@ -1265,10 +1280,10 @@ class Tester(object):
 				sublime.status_message(t('process_already_running'))
 				return
 
-		# A test that does not exist yet is the interactive placeholder:
-		# its input comes from the clipboard, so the run clock may not
-		# start until the user provides something.
-		self.awaiting_input = n >= len(tests)
+		# Only a USER-INITIATED new blank test is a paste placeholder. An
+		# automatic Run on a file with zero tests runs one complete empty
+		# input (stdin closed) at the plain time limit instead of idling.
+		self.awaiting_input = bool(manual and n >= len(tests))
 
 		# Pad up to n: 'Run failed tests' can jump the iterator past
 		# accepted tests, so a single append is not enough (it used to
@@ -1375,8 +1390,10 @@ class Tester(object):
 		ones this session never ran - so indexing prog_out directly used
 		to raise IndexError inside a Sublime callback (silently swallowed).
 		"""
-		self.fold_outputs()
 		if 0 <= i < len(self.prog_out):
+			# Fold ONLY this test's parts: folding every part list on every
+			# output_at() made an N-card panel walk do O(N^2) lock/loop work.
+			self.fold_outputs(i)
 			return self.prog_out[i]
 		return ''
 

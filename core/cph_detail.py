@@ -3,54 +3,26 @@ tab command).
 
 Moved verbatim out of test_manager.py (docs/REFACTOR_SPEC.md sec 5.1)."""
 
-import sublime, sublime_plugin
-import os
+import sublime
 import re
 from sublime import Region, Phantom, PhantomSet
 from os import path
-from time import monotonic, sleep, time
 import threading
 
-from ..Modules.ProcessManager import ProcessManager
-from .cph_settings import package_name, get_settings, get_tests_paths, load_all_tests, save_tests, save_tests_async, is_run_supported_ext, get_problem_limits, notify_io_error, get_problem_io, record_runtime, last_io_error
-from .cph_target import visible as context_menu_visible
-from .cph_jump import (diagnostics as parse_diagnostics,
-							esc, links_html, one_link, set_targets,
-							jump_to_location,
-							handle_event as handle_jump_event)
-from .cph_build_mode import label as build_mode_label
-from .cph_views import (tag_run_view, tag_detail_view,
-							 detail_view_matches,
-							 views_owned_by, close_views)
-from .cph_std_ladder import reset as std_ladder_reset
-from .cph_calibrate import label as calibrate_label
-from .cph_parallel import run_batch as run_parallel_batch
-from .cph_checker import (config as checker_config,
-							   executable as checker_executable,
-							   judge as checker_judge)
-from .cph_stats import record_run as stats_record_run
-from .cph_stats import take_save_error as stats_take_save_error
-from .cph_subtasks import (parse as subtask_parse,
-								evaluate as subtask_evaluate,
-								html as subtask_html)
-from .cph_interactive import (config as interactor_config,
-								   executable as interactor_executable,
-								   run_case as interactive_run_case)
+from .cph_settings import get_settings, get_problem_io
+from .cph_jump import esc, one_link, set_targets, handle_event as handle_jump_event
+from .cph_views import tag_detail_view, detail_view_matches
+from .cph_subtasks import parse as subtask_parse, evaluate as subtask_evaluate
 from .cph_resources import read_resource
-from .cph_text import truncate_utf8, utf8_len
 from ..Highlight.test_interface import (get_test_styles, is_classic,
                                      panel_theme)
-from .cph_verdict import (get_verdict, get_verdict_for_answers,
-							   get_verdict_by_name, build_line_diff,
-							   apply_output_limit,
-							   outputs_equal, find_crash_location,
-							   looks_like_crash)
-from .cph_judge import judge as judge_run
-from .cph_gdb_trace import names_source as _names_source_impl
-from .cph_i18n import t, t_message
+from .cph_verdict import outputs_equal
+from .cph_i18n import t
 
 from .cph_answers import _matching_answer, _primary_answer
-from .cph_render import _kind_bg, _label_prefixed, _row_bg, _themed_verdict_text, _verdict_colors
+from .cph_render import (_kind_bg, _label_prefixed, _row_bg, _themed_verdict_text,
+                         _verdict_colors, _limits_for, _limit_reference,
+                         _metric_color, metric_cell_fields, identity_pad_html)
 from .cph_panel import _DETAIL_DIFF_LIMIT, _diff_with_cap
 
 #: Outputs above this combined size compute their diff on a worker.
@@ -169,15 +141,12 @@ class CphDetailMixin(object):
         subtask line and the file-IO line stay static (always visible, no
         card): each is one line that never needs hiding.
 		"""
-		# The page opens with THREE empty lines, one per phantom that hangs
-		# above the text: the jump chip (line 1), the badge card (line 2), and
-		# the first section's card (line 3). A LAYOUT_BLOCK phantom is drawn
-		# below the line its region points at, so two phantoms that share a
-		# line share a row - the header and the first card used to anchor on
-		# the same newline and drew on top of each other. One line each is the
-		# only bookkeeping that keeps them apart, and it costs one blank row
-		# of page padding.
-		lines = ['', '', '']
+		# Two anchor lines at the top: the combined header+jump phantom hangs on
+		# line 0, the first block's card on line 1. (LAYOUT_BLOCK draws below the
+		# line of its region, so separate phantoms still need separate lines; the
+		# old separate jump phantom cost a third blank line, now merged into the
+		# header phantom and handled visually by the card's own margin-bottom.)
+		lines = ['', '']
 		blocks = []
 
 		def begin_block(bid, title, meta='', copy=None, kind=''):
@@ -362,6 +331,8 @@ class CphDetailMixin(object):
 					lines.append('')
 					lines.append(t('diff_shown_truncated', shown=len(shown),
 						n=len(ops)))
+					if marks is not None:
+						marks.append((len(lines) - 1, 'dim'))
 		lines.append('')
 		end_block(rec)
 
@@ -559,18 +530,32 @@ class CphDetailMixin(object):
 			memory_str = esc(_label_prefixed(
 				test.get_nice_memory(), 'memory').replace('&nbsp;', '\u00a0'))
 		_hbg, _hfg = _verdict_colors(name)
+		tl, ml = _limits_for(self.view)
+		t_label = t('test_label')
+		cells = metric_cell_fields(
+			_label_prefixed(test.get_nice_runtime(), 'time'),
+			(_label_prefixed(test.get_nice_memory(), 'memory')
+			 if test.memory not in ('-', None) else ''),
+			_limit_reference(tl, 'ms'), _limit_reference(ml, 'MB'))
+		aligned = not is_classic()
+		badge_plain = _themed_verdict_text(name)
 		return template.format(
 			test_type=test_type,
 			verdict_class='verdict-' + name,
-			verdict_short=esc(_themed_verdict_text(name)),
+			verdict_short=esc(badge_plain),
 			verdict_bg=_hbg,
 			verdict_fg=_hfg,
 			row_bg=_row_bg(name),
-			test_label=esc(t('test_label')),
+			test_label=esc(t_label),
 			test_id=i + 1,
-			runtime=runtime_str,
+			test_id_pad=identity_pad_html(badge_plain, t_label, i + 1) if aligned else '',
+			runtime=cells['runtime'] if aligned else runtime_str,
+			time_ref=cells['time_ref'] if aligned else '',
 			memory_display=memory_display,
-			memory=memory_str,
+			memory=cells['memory'] if aligned else memory_str,
+			memory_ref=cells['memory_ref'] if aligned else '',
+			time_color=_metric_color(getattr(test, 'runtime', '-'), tl),
+			mem_color=_metric_color(getattr(test, 'memory', '-'), ml),
 		)
 	def show_test_detail_phantom(self, i):
 		"""Original inline minihtml detail panel (detail_style = 'phantom')."""
@@ -791,12 +776,9 @@ class CphDetailViewMixin(object):
 		v = self.view
 		style = get_test_styles(v)
 		out = []
-		header = self._header_phantom(self._header_html)
+		header = self._header_phantom(self._header_html, jump=self._jump_spec)
 		if header is not None:
 			out.append(header)
-		jump = self._jump_phantom(self._jump_spec)
-		if jump is not None:
-			out.append(jump)
 		for one in self._blocks:
 			out.append(self._card_phantom(one, style))
 		self.phantoms.update(out)
@@ -881,6 +863,7 @@ class CphDetailViewMixin(object):
 				 ('cph-detail-want-fb', 'markup.inserted')),
 		'got': (('cph-detail-got', 'region.redish'),
 				('cph-detail-got-fb', 'markup.deleted')),
+		'dim': (('cph-detail-dim', 'comment'),),
 	}
 	def set_marks(self, marks, hidden_lines=None):
 		"""Paint the diff pairs. `marks` are (line_index, kind) in the FULL
@@ -920,48 +903,31 @@ class CphDetailViewMixin(object):
 								  sublime.DRAW_NO_OUTLINE)
 				else:
 					v.erase_regions(key)
-	def _jump_phantom(self, jump):
-		"""The clickable 'jump to the source line' chip, or None.
+	def _header_phantom(self, header, jump=None):
+		"""Combined header card + jump chip in ONE phantom on line 0, or None.
 
-		The detail view is a real (plain text) view, and a plain text view has
-		no links - a phantom is the only way to make the location clickable.
-		`jump` is [path, line, label] or None.
+		Anchored at Region(0): the jump link row (a <div> block from one_link)
+		stacks inside the same phantom below the badge card instead of owning
+		a separate buffer line and a second LAYOUT_BLOCK phantom. That cuts
+		the reserved top lines from three to two without ever sharing a point.
+		Click events all route through on_header_event, which already falls
+		back to handle_jump_event for jump: links.
 		"""
 		v = self.view
-		if not jump or not jump[0]:
+		jump_html = ''
+		if jump and jump[0]:
+			label = jump[2] if len(jump) > 2 else None
+			j_html, targets = one_link(jump[0], jump[1], label=label)
+			set_targets(v, targets)
+			jump_html = j_html
+		if not header and not jump_html:
 			return None
-		label = jump[2] if len(jump) > 2 else None
-		html, targets = one_link(jump[0], jump[1], label=label)
-		set_targets(v, targets)
-		content = get_test_styles(v) + html
-
-		def onclick(event):
-			handle_jump_event(v, event)
-
-		return Phantom(Region(0), content, sublime.LAYOUT_BLOCK, onclick)
-	def _header_phantom(self, header):
-		"""The badge card above the detail text, or None.
-
-		Anchored on the SECOND line, not the first: the jump chip owns line 1
-		and a LAYOUT_BLOCK phantom is drawn below the line its region points
-		at, so a header on line 1 would share a row with the jump chip. The
-		build reserves one empty line per phantom at the top of the page (see
-		build_detail).
-
-		Header and jump chip are assembled into ONE update() call: Sublime's
-		PhantomSet has no public list of what it currently holds, so a method
-		that read them back to insert one more would work in the unit tests
-		(whose stand-in keeps a list) and raise AttributeError in the editor.
-		"""
-		v = self.view
-		if not header:
-			return None
-		content = get_test_styles(v) + header
+		content = get_test_styles(v) + (header or '') + jump_html
 
 		def onclick(event, cmd=self):
-			cmd.on_header_event(event)
+			return cmd.on_header_event(event)
 
-		return Phantom(Region(1), content, sublime.LAYOUT_BLOCK, onclick)
+		return Phantom(Region(0), content, sublime.LAYOUT_BLOCK, onclick)
 	def on_header_event(self, event):
 		v = self.view
 		if event == 'detail-close':

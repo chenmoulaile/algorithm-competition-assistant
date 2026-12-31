@@ -9,16 +9,16 @@ _BLOCK_SEP = '/*@block*/'
 
 
 def panel_theme():
-    """The theme the panel renders with: 'classic' or 'modern'.
+    """The theme the panel renders with: 'modern', 'rail' or 'classic'.
 
-    'classic' is the original look, kept untouched under Highlight/classic/
-    so the redesign can be compared against it (and rolled back to) without
-    reinstalling anything.
+    'classic' is the original look, kept untouched under Highlight/classic/.
+    Unknown setting values fall back to 'modern' rather than half-matching.
     """
     try:
-        return str(get_settings().get('panel_theme', 'modern') or 'modern').lower()
+        theme = str(get_settings().get('panel_theme', 'modern') or 'modern').lower()
     except Exception:
         return 'modern'
+    return theme if theme in ('modern', 'rail', 'classic') else 'modern'
 
 
 def is_classic():

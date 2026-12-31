@@ -2,53 +2,15 @@
 
 Moved verbatim out of test_manager.py (docs/REFACTOR_SPEC.md sec 5.1)."""
 
-import sublime, sublime_plugin
+import sublime
 import os
-import re
-from sublime import Region, Phantom, PhantomSet
-from os import path
-from time import monotonic, sleep, time
-import threading
 
-from ..Modules.ProcessManager import ProcessManager
-from .cph_settings import package_name, get_settings, get_tests_paths, load_all_tests, save_tests, save_tests_async, is_run_supported_ext, get_problem_limits, notify_io_error, get_problem_io, record_runtime, last_io_error
-from .cph_target import visible as context_menu_visible
-from .cph_jump import (diagnostics as parse_diagnostics,
-							esc, links_html, one_link, set_targets,
-							jump_to_location,
-							handle_event as handle_jump_event)
-from .cph_build_mode import label as build_mode_label
-from .cph_views import (tag_run_view, tag_detail_view,
-							 detail_view_matches,
-							 views_owned_by, close_views)
-from .cph_std_ladder import reset as std_ladder_reset
-from .cph_calibrate import label as calibrate_label
-from .cph_parallel import run_batch as run_parallel_batch
-from .cph_checker import (config as checker_config,
-							   executable as checker_executable,
-							   judge as checker_judge)
-from .cph_stats import record_run as stats_record_run
-from .cph_stats import take_save_error as stats_take_save_error
-from .cph_subtasks import (parse as subtask_parse,
-								evaluate as subtask_evaluate,
-								html as subtask_html)
-from .cph_interactive import (config as interactor_config,
-								   executable as interactor_executable,
-								   run_case as interactive_run_case)
-from .cph_resources import read_resource
-from .cph_text import truncate_utf8, utf8_len
-from ..Highlight.test_interface import (get_test_styles, is_classic,
-                                     panel_theme)
-from .cph_verdict import (get_verdict, get_verdict_for_answers,
-							   get_verdict_by_name, build_line_diff,
-							   apply_output_limit,
-							   outputs_equal, find_crash_location,
-							   looks_like_crash)
-from .cph_judge import judge as judge_run
-from .cph_gdb_trace import names_source as _names_source_impl
-from .cph_i18n import t, t_message
+from .cph_settings import get_settings, get_problem_limits
+from ..Highlight.test_interface import is_classic, panel_theme
+from .cph_i18n import t
 
 from .cph_answers import _primary_answer
+from .cph_jump import esc
 
 def _large_sample_preview(value):
 	"""Bound Minihtml payloads while keeping the full sample for the process.
@@ -83,41 +45,42 @@ def _count_text_units(s):
 
 
 def _card_row_segments(with_memory=False):
-	"""Worst-case card row: 2-digit id, 6-digit runtime, optional memory."""
-	segments = (
-		' ' + t('test_label') + ' 88 ',
+	"""Fallback row segments: identity, action chips, metric + reference."""
+	segments = [
+		' ' + t('test_label') + ' 888 ',
 		' ' + t('edit') + ' ',
 		' ' + t('run') + ' ',
 		' ' + t('detail') + ' ',
 		' 9999ms ',
-	)
+		' /2000ms ',
+	]
 	if with_memory:
-		segments += (' 888.88 MB ',)
+		segments += (' 888.88 MB ', ' /256MB ')
 	return segments
 
 
 #: verdict code -> a symbol that survives greyscale / colour-blindness.
 _VERDICT_SYMBOLS = {
-	'AC': '\u2713',   # check mark
-	'WA': '\u2717',   # ballot x
-	'TLE': '\u25f7',  # clock quadrant
-	'MLE': '\u25a4',  # square with horizontal fill
-	'OLE': '\u25a5',  # square with vertical fill
-	'RE': '\u26a0',   # warning sign
-	'PE': '\u2260',   # not equal
-	'CE': '\u2298',   # circled division slash
-	'PC': '\u25d0',   # circle with left half black
-	'SK': '\u2013',   # en dash
-	'UKE': '?',
-	'RF': '\u2298',
-	'SE': '\u203c',   # double exclamation
-	'RJ': '\u2717',
-	'WT': '\u2026',
-	'CP': '\u2026',
-	'CPD': '\u2026',
-	'JG': '\u2026',
-	'JGD': '\u2026',
-	'CMP': '\u2026',
+    'AC': '\u2713',
+    'WA': '\u2717',
+    'TLE': '\u23f1',
+    'MLE': '\u25a4',
+    'OLE': '\u25a4\u25a4',
+    'RE': '\u26a0',
+    'PE': '\u2260',
+    'CE': '\u2298',
+    'PC': '\u2691',
+    'SK': '\u293c',
+    'UKE': '?',
+    'RF': '\u2297',
+    'SE': '\u203c',
+    'RJ': '\u2715',
+    'WT': '\u2026',
+    'CP': '\u25d4',
+    'CPD': '\u25d1',
+    'JG': '\u25d0',
+    'JGD': '\u25d5',
+    'CMP': '\u25c8',
 }
 
 
@@ -229,17 +192,32 @@ def _first_diff_hint(test):
 
 
 def _limits_for(view):
-	"""(time_limit_ms, memory_limit_mb) for the file this panel belongs to."""
+	"""(time_limit_ms, memory_limit_mb) for the source this panel belongs to.
+
+	Run panels and detail tabs are scratch views whose view.file_name() is
+	None; their real source path lives in cph_run_source / cph_detail_source.
+	Reading only file_name() made time/memory limit references always vanish.
+	"""
 	tl = ml = None
+	source = ''
 	try:
-		entry = get_problem_limits(view.file_name() or '') or {}
+		st = view.settings()
+		source = st.get('cph_run_source') or st.get('cph_detail_source') or ''
+	except Exception:
+		pass
+	try:
+		source = source or view.file_name() or ''
+	except Exception:
+		pass
+	try:
+		entry = get_problem_limits(source) or {} if source else {}
 		tl = entry.get('time_limit_ms')
 		ml = entry.get('memory_limit_mb')
 	except Exception:
 		pass
 	if not tl or not ml:
 		try:
-			ext = os.path.splitext(view.file_name() or '')[1].lstrip('.').lower()
+			ext = os.path.splitext(source)[1].lstrip('.').lower()
 			for opt in (get_settings().get('run_settings') or []):
 				if isinstance(opt, dict) and ext in (opt.get('extensions') or []):
 					tl = tl or opt.get('time_limit_ms')
@@ -326,6 +304,47 @@ def _limit_reference(limit, unit):
 	return '/%d%s' % (limit, unit)
 
 
+# Fixed metric cell widths in character cells (value right-aligned, dim
+# limit reference right-padded so the next column starts at the same x).
+# NBSP is real U+00A0, never the &nbsp; entity, so len() == rendered width.
+_RUNTIME_VAL_COL = 8
+_RUNTIME_REF_COL = 8
+_MEMORY_VAL_COL = 9
+_MEMORY_REF_COL = 8
+_IDENTITY_CELLS = 20
+
+
+def _pad_cell_plain(text, width, right=False):
+    text = ('' if text is None else str(text)).replace('&nbsp;', u'\u00a0')
+    pad = max(0, width - len(text))
+    return (text + u'\u00a0' * pad) if right else (u'\u00a0' * pad + text)
+
+
+def metric_cell_fields(runtime_value, memory_value, time_ref, memory_ref):
+    """Escaped HTML strings for fixed-width metric value + dim reference cells."""
+    return {
+        'runtime': esc(_pad_cell_plain(runtime_value, _RUNTIME_VAL_COL)),
+        'time_ref': esc(_pad_cell_plain(time_ref, _RUNTIME_REF_COL, right=True)),
+        'memory': esc(_pad_cell_plain(memory_value, _MEMORY_VAL_COL)),
+        'memory_ref': esc(_pad_cell_plain(memory_ref, _MEMORY_REF_COL, right=True)),
+    }
+
+
+def identity_pad_html(verdict_short, test_label, test_id):
+    """Real NBSP padding after 'test N' so the identity chip has one width.
+
+    Pads in display cells (wide CJK characters count as two cells), keeping
+    the metric column start identical across AC/WA/TLE badges and 1..100 ids.
+    """
+    badge_plain = ('' if verdict_short is None else str(verdict_short))
+    label_plain = '%s %s' % (test_label or '', test_id)
+    b_a, b_w = _count_text_units(badge_plain)
+    l_a, l_w = _count_text_units(label_plain)
+    used = b_a + 2 * b_w + 1 + l_a + 2 * l_w  # +1 for the &nbsp; gap in template
+    n = max(1, _IDENTITY_CELLS - used)
+    return u'\u00a0' * n
+
+
 def _label_prefixed(value, key):
 	""""time: 2542ms" when the labels setting is on, the bare value otherwise.
 
@@ -388,14 +407,12 @@ def _widest_row_px(view, rows, badge=False):
 			a, w = _count_text_units(seg)
 			ascii_n += a
 			wide_n += w
-		ascii_n += 6  # single space between the inline <a> buttons
-
 		width = ascii_n * em + wide_n * wide_px
 		if badge:
-			# verdict badge: 10px monospace bold, up to 3 chars + padding + margin
-			width += 3 * 10 * 0.65 + 3 + 2
-		# 1px padding around each of the ~6 buttons + block spacing (CSS px = DIP)
-		width += 6 * 2 + 8
+			# verdict badge (symbol + space + code) in the view's own font + 2px*2 padding
+			width += 4 * em + 4
+		# Chips have CSS padding 4px 8px (16px horizontal) + 4px margin-right.
+		width += max(1, len(segments)) * 20 + 8
 		widest = max(widest, width * 1.08)
 	return widest
 

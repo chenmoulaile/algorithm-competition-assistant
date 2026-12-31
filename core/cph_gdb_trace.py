@@ -312,34 +312,8 @@ def find_crash(text, source_file=None):
 
 def _kill_tree(proc):
     """gdb 被超时打断时，它拉起来的被测程序不能留在后台跑。"""
-    if proc is None or proc.poll() is not None:
-        return
-    if os.name == 'nt':
-        try:
-            subprocess.Popen(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
-                             stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL,
-                             startupinfo=_hidden()).wait(timeout=3)
-            return
-        except Exception:
-            pass
-    # replay() launches gdb with start_new_session (own process group), so the
-    # debuggee gdb spawned shares that group. Killing only gdb left a looping
-    # program running in the background forever; take the whole group down.
-    # The pgid==pid guard keeps this safe if a caller ever reuses _kill_tree
-    # on a process that did NOT get its own session (killpg would hit the host).
-    try:
-        import signal
-        pgid = os.getpgid(proc.pid)
-        if pgid == proc.pid:
-            os.killpg(pgid, signal.SIGKILL)
-            return
-    except Exception:
-        pass
-    try:
-        proc.kill()
-    except Exception:
-        pass
+    from . import cph_proc
+    cph_proc.kill_tree(proc)
 
 
 def replay(gdb, program, log_path, stdin_bytes=None, timeout=5.0, cwd=None):

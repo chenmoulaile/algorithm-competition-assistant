@@ -14,6 +14,7 @@ Run:  python tests/check_perf.py        (from the package root)
 """
 
 import os
+import shlex
 import sys
 import time
 import json
@@ -143,7 +144,7 @@ def main():
     print('  ratio compare:parse = %.1f : 1' % (per / per2 if per2 else 0))
 
     print('\n== 6. conclusion ==')
-    print('  import cost   : %.1f ms once per Sublime start (Python 3.3 host)' % total)
+    print('  import cost   : %.1f ms once per Sublime start (Python 3.8/3.14 host)' % total)
     print('  compare cost  : %.4f ms per verdict comparison' % per)
     print('  a g++ compile : 100-4000 ms (measured in this repo\'s README)')
     print('  => Python is %.2f%% of a compile; a C++ rewrite saves nothing the'
@@ -151,57 +152,149 @@ def main():
     print('     user can feel and costs the entire plugin every stability win.')
 
 
-def _measure_pch():
-    """P0 8.4: compile cost with and without the optional PCH."""
-    import shutil
+def _pch_argv_from_cmd(cmd):
+    if os.name != 'nt':
+        return shlex.split(cmd)
+    parts = shlex.split(cmd, posix=False)
+    return [p[1:-1] if len(p) >= 2 and p[0] == '"' and p[-1] == '"' else p
+            for p in parts]
+
+
+def _compile_timed(cmd, extra_args=None):
     import subprocess
+    args = _pch_argv_from_cmd(cmd)
+    if extra_args:
+        # Insert extra driver flags right after the compiler argv[0].
+        args = [args[0]] + list(extra_args) + args[1:]
+    t0 = time.perf_counter()
+    proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    took = time.perf_counter() - t0
+    err = (proc.stderr or b'').decode('utf-8', 'replace')
+    return proc.returncode, took, err
+
+
+def _find_cxx():
+    import shutil
+    for name in ('g++', 'clang++', 'g++.exe', 'clang++.exe'):
+        found = shutil.which(name)
+        if found:
+            return found
+    for guess in (r'D:\MSYS2\mingw64\bin\g++.exe',
+                  r'C:\msys64\mingw64\bin\g++.exe'):
+        if os.path.isfile(guess):
+            return guess
+    return None
+
+
+def _verify_pch_loaded(pch, compiler, flags, hdr, prebuilt, tmp):
+    """Prove the PCH binary itself is loaded, not silently skipped to text.
+
+    The probe source has ZERO #include lines yet uses std::vector and std::cout;
+    -include-pch (Clang) errors on an unreadable PCH and GCC -include must show
+    the .gch in -H output with no invalid-PCH warning.
+    """
+    import subprocess
+    proof = os.path.join(tmp, 'proof.cpp')
+    with open(proof, 'w', encoding='utf-8') as f:
+        f.write('int main(){ std::vector<int> v(3, 7); std::cout << v[0]; return 0; }\n')
+    exe = os.path.join(tmp, 'proof.exe')
+    pch_args = (['-include-pch', prebuilt]
+                if pch._compiler_kind(compiler, flags) == 'clang'
+                else ['-include', hdr])
+    args = [compiler, proof, '-std=c++17', '-O2', '-H', '-Winvalid-pch'] \
+        + pch_args + ['-o', exe]
+    proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    err = (proc.stderr or b'').decode('utf-8', 'replace')
+    bad_words = ('invalid pch', 'invalid precompiled', 'was ignored', 'not a clang pch')
+    clean = not any(w in err.lower() for w in bad_words)
+    gcc_mark = True
+    if pch._compiler_kind(compiler, flags) != 'clang':
+        gcc_mark = any(line.startswith('!') and '.gch' in line
+                       for line in err.splitlines())
+    return proc.returncode == 0 and clean and gcc_mark, err[-300:]
+
+
+def _measure_pch():
+    """P0 8.4: compile cost with and without the optional PCH, on real g++/clang++."""
     import tempfile
     import importlib
-    gxx = shutil.which('g++') or shutil.which('g++.exe')
-    if not gxx:
-        for g in (r'D:\MSYS2\mingw64\bin\g++.exe',
-                  r'C:\msys64\mingw64\bin\g++.exe'):
-            if os.path.isfile(g):
-                gxx = g
-                break
     print('\n== 7. compile cost: optional precompiled header ==')
+    gxx = _find_cxx()
     try:
         pch = importlib.import_module('cphpkg.core.cph_pch')
+        csettings = importlib.import_module('cphpkg.core.cph_settings')
         check('core.cph_pch exposes augment and pch_paths',
               callable(getattr(pch, 'augment', None))
               and callable(getattr(pch, 'pch_paths', None)))
     except Exception as e:
         check('core.cph_pch imports', False, repr(e))
-    if not gxx:
-        print('  skipped: no g++ found')
         return
+    if not gxx:
+        print('  skipped: no g++/clang++ found')
+        return
+    settings = csettings.get_settings()
+    if not isinstance(settings, dict):
+        settings = {}
+        csettings.init_settings(settings)
+    saved_enabled = settings.get('pch_enabled', None)
+    had_enabled = 'pch_enabled' in settings
+    old_dir = os.environ.get('CPH_PCH_DIR')
     tmp = tempfile.mkdtemp(prefix='cph-perf-pch-')
     try:
+        settings['pch_enabled'] = True
+        os.environ['CPH_PCH_DIR'] = os.path.join(tmp, 'cache')
+        info = pch.pch_paths('"%s" x.cpp -std=c++17 -O2 -o x.exe' % gxx)
+        compiler, flags, hdr, prebuilt = info
         src = os.path.join(tmp, 'main.cpp')
         with open(src, 'w', encoding='utf-8') as f:
-            f.write('#include <bits/stdc++.h>\nint main(){return 0;}\n')
+            f.write(pch.benchmark_source(compiler, flags))
         exe = os.path.join(tmp, 'a.exe')
-        def run(args):
-            t0 = time.time()
-            subprocess.run(args, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
-            return time.time() - t0
-        normal = run([gxx, src, '-std=c++17', '-O2', '-o', exe])
-        hdr = os.path.join(tmp, 'std.h')
-        with open(hdr, 'w', encoding='utf-8') as f:
-            f.write('#include <bits/stdc++.h>\n')
-        gch = hdr + '.gch'
-        build = run([gxx, '-x', 'c++-header', hdr, '-std=c++17', '-O2',
-                     '-o', gch])
-        withpch = run([gxx, src, '-std=c++17', '-O2', '-include', hdr,
-                       '-o', exe])
-        print('  normal compile (<bits>, -O2) : %.2f s' % normal)
-        print('  PCH one-off build            : %.2f s' % build)
-        print('  compile with PCH             : %.2f s' % withpch)
-        print('  speedup per compile          : %.2fx' % (normal / withpch if withpch else 0))
+        cmd = '"%s" "%s" -std=c++17 -O2 -o "%s"' % (gxx, src, exe)
+
+        t0 = time.perf_counter()
+        aug = pch.augment(cmd, src)
+        first_build = time.perf_counter() - t0
+        check('PCH augment builds a real PCH artifact via production path',
+              aug != cmd and os.path.isfile(prebuilt),
+              'aug=%r exists=%s' % (aug, os.path.isfile(prebuilt)))
+        loaded_ok, why = _verify_pch_loaded(pch, compiler, flags, hdr,
+                                            prebuilt, tmp)
+        check('compiler actually loads the built PCH (zero-#include probe)',
+              loaded_ok, why)
+
+        normal_times, pch_times = [], []
+        normal_ok = pch_ok = True
+        for _ in range(5):
+            rc_n, dt_n, err_n = _compile_timed(cmd)
+            rc_p, dt_p, err_p = _compile_timed(aug)
+            if rc_n != 0:
+                normal_ok = False
+            if rc_p != 0:
+                pch_ok = False
+            normal_times.append(dt_n)
+            pch_times.append(dt_p)
+        normal_times.sort()
+        pch_times.sort()
+        n_best, p_best = normal_times[0], pch_times[0]
+        n_med, p_med = normal_times[2], pch_times[2]
+        print('  header mode: %s' % ('bits/stdc++.h' if 'bits/stdc++.h' in pch.benchmark_source(compiler, flags) else 'portable standard headers'))
+        print('  normal compile (-O2, min/median of 5) : %.3f s / %.3f s' % (n_best, n_med))
+        print('  PCH one-off build                     : %.3f s' % first_build)
+        print('  compile with PCH (min/median of 5)    : %.3f s / %.3f s' % (p_best, p_med))
+        print('  speedup per compile                   : %.2fx' % (n_best / p_best if p_best else 0))
+        check('both normal and PCH compiles actually succeed', normal_ok and pch_ok,
+              'normal_ok=%s pch_ok=%s' % (normal_ok, pch_ok))
         check('a PCH-enabled compile is faster than the normal compile',
-              withpch < normal, 'normal=%.2f pch=%.2f' % (normal, withpch))
+              p_best < n_best, 'normal_best=%.3f pch_best=%.3f' % (n_best, p_best))
     finally:
+        if had_enabled:
+            settings['pch_enabled'] = saved_enabled
+        else:
+            settings.pop('pch_enabled', None)
+        if old_dir is None:
+            os.environ.pop('CPH_PCH_DIR', None)
+        else:
+            os.environ['CPH_PCH_DIR'] = old_dir
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -386,11 +479,59 @@ def _measure_truncation():
 
 def _measure_memory_peak():
     import importlib
+    import subprocess
     print('\n== 12. memory peak sampling: OS counters ==')
     mem = importlib.import_module('cphpkg.Modules.memprobe')
     sample = mem.sample_memory_bytes(os.getpid())
     check('memory sampler reads an OS peak for this process',
           sample is not None and sample > 0, repr(sample))
+
+    # Short-lived spike: 64 MB touched and freed before exit. On POSIX the
+    # exact per-child ru_maxrss captured by poll_proc's wait4 must see it
+    # without relying on any polling sample; on Windows PeakWorkingSetSize
+    # read while the process handle is open must also see it.
+    cph_proc = importlib.import_module('cphpkg.core.cph_proc')
+    if os.name != 'nt':
+        code = ('b = bytearray(64 * 1024 * 1024)\n'
+                'for i in range(0, len(b), 4096): b[i] = 1\n'
+                'b = None\n')
+        proc = cph_proc.popen([sys.executable, '-c', code],
+                              stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
+        rc = cph_proc.wait_proc(proc, timeout=30)
+        peak = cph_proc.peak_rss_bytes(proc)
+        check('POSIX wait4 rusage captures a 64 MB spike freed before exit',
+              rc == 0 and peak >= 32 * 1024 * 1024,
+              'rc=%r peak_mb=%.1f' % (rc, peak / 1048576.0))
+    else:
+        code = ('import sys, time\n'
+                'b = bytearray(64 * 1024 * 1024)\n'
+                'for i in range(0, len(b), 4096): b[i] = 1\n'
+                'sys.stdout.write("READY\\n"); sys.stdout.flush()\n'
+                'time.sleep(2.0)\n')
+        proc = subprocess.Popen([sys.executable, '-c', code],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+        ready = []
+        def _wait_ready():
+            try:
+                ready.append(proc.stdout.readline())
+            except Exception:
+                pass
+        reader = threading.Thread(target=_wait_ready)
+        reader.daemon = True
+        peak = 0
+        try:
+            reader.start()
+            reader.join(timeout=15.0)
+            peak = mem.sample_memory_bytes(proc.pid) or 0
+        finally:
+            cph_proc.kill_tree(proc)
+        check('Windows PeakWorkingSetSize sees a 64 MB working-set allocation',
+              bool(ready) and peak >= 32 * 1024 * 1024,
+              'ready=%r peak_mb=%.1f' % (ready, peak / 1048576.0))
 
 
 def _measure_compile_cache():
@@ -400,6 +541,30 @@ def _measure_compile_cache():
     comp = importlib.import_module('cphpkg.core.cph_compile')
     check('artifact resolver exposes its scan cache',
           hasattr(art, '_ARTIFACT_SCAN_CACHE'))
+    # Behavior check: a repeated non-direct lookup must not re-scan the folder,
+    # and a directory change (new file) invalidates the cached answer.
+    art_tmp = tempfile.mkdtemp(prefix='cph-perf-art-')
+    real_scan = art._scan_artifact
+    scans = [0]
+    def counting_scan(*a, **k):
+        scans[0] += 1
+        return real_scan(*a, **k)
+    try:
+        candidate = os.path.join(art_tmp, 'mangled-name.exe')
+        open(candidate, 'w').close()
+        wanted = os.path.join(art_tmp, 'other-wanted.exe')
+        art._ARTIFACT_SCAN_CACHE.clear()
+        art._scan_artifact = counting_scan
+        r1 = art.resolve_artifact(wanted, art_tmp, started_at=time.time() - 10)
+        r2 = art.resolve_artifact(wanted, art_tmp, started_at=time.time() - 10)
+        first_scans = scans[0]
+        check('artifact lookup resolves the directory candidate', r1 == candidate, repr(r1))
+        check('second artifact lookup hits the cache (one directory scan)',
+              r2 == r1 and first_scans == 1 and scans[0] == 1,
+              'scans=%r' % scans[0])
+    finally:
+        art._scan_artifact = real_scan
+        shutil.rmtree(art_tmp, ignore_errors=True)
     tmp = tempfile.mkdtemp(prefix='cph-perf-fp-')
     try:
         src = os.path.join(tmp, 'main.cpp')

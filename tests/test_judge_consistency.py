@@ -215,26 +215,59 @@ def _parallel_verdict(par, case):
     return res['verdict']['name']
 
 
-def _benchmark_verdict(par, case):
-    # Benchmark goes through run_batch(workers=1) exactly like the real
-    # _benchmark_batch does (test_manager.py).
+def _benchmark_verdict(run_mod, par, case, extra_cases=None):
+    """Drive the REAL production CphRunMixin._benchmark_batch entry point.
+
+    Unlike calling par.run_batch directly with hand-written arguments, this
+    exercises _benchmark_batch's own settings lookup (float_tolerance,
+    regard_pe_as_ac) and its multi-answer list. Only on_done delivery is
+    wrapped to capture the raw results (production on_done suppresses them on
+    cancel, which is itself part of what we test).
+    """
     out = {}
-    done = threading.Event()
+    done_evt = threading.Event()
+    real_run_batch = run_mod.run_parallel_batch
 
-    def on_done(results):
-        out['results'] = results
-        done.set()
+    def capturing_run_batch(*a, **k):
+        orig_done = k.get('on_done')
+        def wrapped_done(results):
+            out['results'] = results
+            if orig_done is not None:
+                orig_done(results)
+            done_evt.set()
+        k['on_done'] = wrapped_done
+        return real_run_batch(*a, **k)
 
-    cancel = threading.Event()
-    if case.get('cancelled'):
-        cancel.set()
+    test_obj = type('_BenchTest', (), {'test_string': '1 2\n'})()
+
+    class _BT(object):
+        tests = [test_obj]
+        def __init__(self, auto_cancel):
+            self._auto_cancel = auto_cancel
+        def begin_batch(self, cancel):
+            if self._auto_cancel:
+                cancel.set()
+        def finish_batch(self):
+            pass
+        def add_batch_manager(self, m):
+            pass
+
+    cmd = run_mod.CphRunMixin.__new__(run_mod.CphRunMixin)
+    cmd.tester = _BT(bool(case.get('cancelled')))
+    cmd.tester_epoch = 3
+    cmd.dbg_file = '/tmp/bench_source.cpp'
+    cmd.manager_factory = lambda tl, ml: (lambda: _ParPM(**_par_kwargs(case)))
+    cmd.report_benchmark = lambda *a, **k: None
+
+    expected_ans = case.get('answers') or case.get('answer', '42\n')
+    runs = int(case.get('runs', 2) or 2)
     tl = 60 if case.get('timed_out') else 100000
-    par.run_batch(lambda: _ParPM(**_par_kwargs(case)),
-                  [('1 2\n', [case.get('answer', '42\n')])],
-                  workers=1, time_limit_ms=tl, memory_limit_mb=256,
-                  float_tolerance=0, regard_pe_as_ac=False,
-                  on_done=on_done, cancel=cancel)
-    done.wait(5.0)
+    run_mod.run_parallel_batch = capturing_run_batch
+    try:
+        cmd._benchmark_batch(runs, 0, expected_ans, test_obj, tl, 256)
+        done_evt.wait(5.0)
+    finally:
+        run_mod.run_parallel_batch = real_run_batch
     results = out.get('results') or [None]
     res = results[0]
     if res is None:
@@ -242,11 +275,21 @@ def _benchmark_verdict(par, case):
     return res['verdict']['name']
 
 
-def _interactive_verdict(inter, case):
-    expected_name = case.get('expected_name', 'AC')
-    code = {'AC': 0, 'WA': 1, 'PE': 2}.get(expected_name, 0)
-    inter_cmd = [sys.executable, '-c',
-                 'import sys; sys.stdin.readline(); sys.exit(%d)' % code]
+# Interactor reads the contestant's actual dialogue until EOF and compares
+# tokens against argv[1] (the expected answer), returning testlib-style codes.
+_INTERACTOR_SCRIPT = (
+    'import sys\n'
+    'data = sys.stdin.read()\n'
+    'ok = data.split() == sys.argv[1].split()\n'
+    'sys.stderr.write("interactor says: " + ("ok" if ok else "token mismatch") + "\\n")\n'
+    'sys.stderr.flush()\n'
+    'sys.exit(0 if ok else 1)\n'
+)
+
+
+def _interactive_result(inter, case):
+    answer = case.get('answer', '42\n')
+    inter_cmd = [sys.executable, '-c', _INTERACTOR_SCRIPT, answer]
     if case.get('timed_out') or case.get('cancelled'):
         inter_cmd = [sys.executable, '-c', 'import time; time.sleep(5)']
     sol = _FakeSolution(output=case.get('stdout', '42\n'),
@@ -260,11 +303,14 @@ def _interactive_verdict(inter, case):
     if case.get('cancelled'):
         cancel.set()
     tl = 150 if case.get('timed_out') else 10000
-    res = inter.run_case(lambda: sol, inter_cmd, '1 2\n',
-                         case.get('answer', '42\n'), tl,
-                         wall_time_limit_ms=15000, memory_limit_mb=256,
-                         cancel=cancel)
-    return res['verdict']['name']
+    return inter.run_case(lambda: sol, inter_cmd, '1 2\n',
+                          answer, tl,
+                          wall_time_limit_ms=15000, memory_limit_mb=256,
+                          output_limit=8192, cancel=cancel)
+
+
+def _interactive_verdict(inter, case):
+    return _interactive_result(inter, case)['verdict']['name']
 
 
 def _stress_outcome(text, i18n):
@@ -346,13 +392,16 @@ def run_checks(rt, pkg):
     try:
         tm = importlib.import_module(pkg + '.test_manager')
         par = importlib.import_module(pkg + '.core.cph_parallel')
+        run_mod = importlib.import_module(pkg + '.core.cph_run')
         inter = importlib.import_module(pkg + '.core.cph_interactive')
+        judge_mod = importlib.import_module(pkg + '.core.cph_judge')
         stress = importlib.import_module(pkg + '.cph_stress')
         i18n = importlib.import_module(pkg + '.core.cph_i18n')
+        settings_mod = importlib.import_module(pkg + '.core.cph_settings')
         runners = (
             ('serial', lambda c: _serial_verdict(tm, c)),
             ('parallel', lambda c: _parallel_verdict(par, c)),
-            ('benchmark', lambda c: _benchmark_verdict(par, c)),
+            ('benchmark', lambda c: _benchmark_verdict(run_mod, par, c)),
             ('interactive', lambda c: _interactive_verdict(inter, c)),
             ('stress', lambda c: _stress_verdict(stress, i18n, c)),
         )
@@ -364,6 +413,87 @@ def run_checks(rt, pkg):
                     got = 'ERROR %s: %s' % (type(e).__name__, e)
                 rt.check('%s: %s -> %s' % (path_name, case_id, expected),
                          got == expected, 'got %r' % (got,))
+
+        # Extra cross-path & interactive-specific behavior checks.
+        wa_res = _interactive_result(inter, CASES[1][2])
+        rt.check('interactive WA carries the interactor quitf message into result["message"]',
+                 'token mismatch' in (wa_res.get('message') or ''),
+                 repr(wa_res.get('message')))
+
+        # Interactive runtime starts at solution spawn and ends at its exit,
+        # NOT after the interactor's slow exit / pump teardown.
+        class _SlowSpawnFastRun(_FakeSolution):
+            def run_file(self):
+                t0 = time.monotonic()
+                while time.monotonic() - t0 < 0.06:
+                    time.sleep(0.005)
+                self.spawn_time = time.monotonic()
+                self._born = self.spawn_time
+                self._end_at = self._born + 0.05
+
+            def is_stopped(self):
+                if not getattr(self, '_born', None):
+                    return None
+                if time.monotonic() >= self._end_at:
+                    return self.code
+                return None
+
+            def read(self, bfsize=None):
+                if self.is_stopped() is not None:
+                    if not self._read:
+                        self._read = True
+                        return self.output
+                    self._read_eof = True
+                    return ''
+                return ''
+
+        slow_inter = [sys.executable, '-c',
+                      'import sys, time; time.sleep(0.35); sys.stdin.read(); sys.exit(0)']
+        ss = _SlowSpawnFastRun(output='42\n')
+        res_fast = inter.run_case(lambda: ss, slow_inter, '1 2\n', '42\n', 5000,
+                                  wall_time_limit_ms=8000, memory_limit_mb=256)
+        rt.check('interactive runtime is measured from solution spawn to exit (excludes spawn setup and slow interactor)',
+                 res_fast['verdict']['name'] == 'AC' and res_fast['runtime'] < 200,
+                 'runtime=%r verdict=%r' % (res_fast['runtime'], res_fast['verdict']['name']))
+
+        # Measured runtime over TL is TLE even when solution exits on its own
+        # inside any kill grace (same order as get_verdict_by_code).
+        v_over = judge_mod.judge_interactive(0, 0, runtime=135, time_limit_ms=120)
+        rt.check('judge_interactive judges measured runtime > TL as TLE on exit 0',
+                 v_over['name'] == 'TLE', repr(v_over['name']))
+        v_nt = judge_mod.judge_interactive(0, 0xC0000005, runtime=20, time_limit_ms=1000)
+        rt.check('judge_interactive Windows NTSTATUS solution exit is RE',
+                 v_nt['name'] == 'RE', repr(v_nt['name']))
+        v_stdout = judge_mod.judge_interactive(0, 0, timed_out=True,
+                                               solution_stderr='',
+                                               solution_stdout='Segmentation fault in user string data\n')
+        rt.check('judge_interactive timeout does not treat protocol stdout words as crash text',
+                 v_stdout['name'] == 'TLE', repr(v_stdout['name']))
+
+        # Benchmark really reads float_tolerance / regard_pe_as_ac and all answers.
+        s = settings_mod.get_settings()
+        old_ft = s.get('float_tolerance', 0)
+        old_pe = s.get('regard_pe_as_ac', False)
+        try:
+            s['float_tolerance'] = 0.01
+            v_ft = _benchmark_verdict(run_mod, par, {
+                'stdout': '3.14159\n', 'answer': '3.14\n'})
+            s['float_tolerance'] = 0
+            s['regard_pe_as_ac'] = True
+            v_pe = _benchmark_verdict(run_mod, par, {
+                'stdout': '1   2\n', 'answer': '1 2\n'})
+            s['regard_pe_as_ac'] = False
+            v_multi = _benchmark_verdict(run_mod, par, {
+                'stdout': 'second\n', 'answers': ['first\n', 'second\n']})
+        finally:
+            s['float_tolerance'] = old_ft
+            s['regard_pe_as_ac'] = old_pe
+        rt.check('benchmark honours float_tolerance setting from get_settings()',
+                 v_ft == 'AC', v_ft)
+        rt.check('benchmark honours regard_pe_as_ac setting from get_settings()',
+                 v_pe == 'AC', v_pe)
+        rt.check('benchmark accepts any of multiple stored answers',
+                 v_multi == 'AC', v_multi)
     finally:
         fake.set_timeout = saved_timeout
         fake.platform = saved_platform

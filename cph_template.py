@@ -90,14 +90,21 @@ class CphInsertTemplateCommand(sublime_plugin.TextCommand):
 		# 1. algorithms_base directory (FastOlympicCoding compatible)
 		base = settings.get('algorithms_base')
 		if base:
+			from .core.cph_store import read_text
 			for ext in ('.cpp', '.cc', '.cxx', '.txt'):
 				candidate = path.join(base, word + ext)
+				if not path.isfile(candidate):
+					continue
 				try:
-					if path.exists(candidate):
-						with open(candidate, 'r', encoding='utf-8', errors='replace') as f:
-							return f.read().rstrip('\n')
-				except Exception:
-					pass
+					# Strict UTF-8, BOM tolerated: never insert mojibake into code.
+					return read_text(candidate).rstrip('\n')
+				except UnicodeDecodeError as e:
+					msg = t('template_not_utf8', path=candidate)
+					sublime.error_message(msg)
+					print('[Algorithm Competition Assistant] %s (%s)' % (msg, e))
+				except Exception as e:
+					print('[Algorithm Competition Assistant] template read failed: %s (%s)'
+						  % (candidate, e))
 
 		# 2. user templates from the settings file
 		templates = settings.get('templates') or {}

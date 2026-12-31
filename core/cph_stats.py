@@ -84,6 +84,9 @@ _cache_path = None
 _cache_dirty = False
 _cache_timer = None
 _cache_lock = threading.Lock()
+# Independent lock around whole-file save + _last_save_error: two worker threads
+# saving concurrently must not interleave replaces or clobber each other's error.
+_save_lock = threading.RLock()
 
 _FLUSH_DELAY_SECONDS = 1.0
 
@@ -113,10 +116,12 @@ def _read_disk():
 	"""原始读盘（无锁、不碰缓存）。文件缺失/损坏返回空账本。"""
 	path = stats_path()
 	try:
-		with open(path, 'r', encoding='utf-8') as f:
-			raw = f.read()
+		with open(path, 'rb') as f:
+			raw = f.read().decode('utf-8')
 	except Exception:
 		return {}
+	if raw.startswith(u'\ufeff'):
+		raw = raw[1:]
 	try:
 		data = json.loads(raw)
 	except Exception:
@@ -235,6 +240,12 @@ def load():
 
 
 def save(data):
+	"""Serialize concurrent saves under an independent save lock."""
+	with _save_lock:
+		return _save_atomic(data)
+
+
+def _save_atomic(data):
 	"""原子写入存储：先写同目录下的 .tmp，再 os.replace 覆盖。
 
 	返回 True/False，永不抛异常。父目录不存在时会尽力创建；创建失败
@@ -290,9 +301,10 @@ def take_save_error():
 	instead of on every run.
 	"""
 	global _last_save_error
-	error = _last_save_error
-	_last_save_error = ''
-	return error
+	with _save_lock:
+		error = _last_save_error
+		_last_save_error = ''
+		return error
 
 
 def key_for(file):

@@ -72,13 +72,16 @@ def main():
         mgr.update_configs()
     full_ms = (time.time() - t0) / 5 * 1000.0
 
-    mgr.test_phantoms = []
-    tester.proc_run = True
-    tester.test_iter = len(tests) - 1
-    tester.running_test = len(tests) - 1
+    # Incremental benchmark runs on an already-rendered 100-card panel (do
+    # NOT clear test_phantoms between iterations - clearing them measured an
+    # artificial fresh state instead of a real single-card update).
+    tester.proc_run = False
+    tester.test_iter = len(tests)
+    mgr.update_configs()
+    tester.tests[50].runtime = 77
     t0 = time.time()
-    for _ in range(20):
-        mgr.update_configs(update_last=True)
+    for k in range(20):
+        mgr.update_configs(only_ids=[50])
     inc_ms = (time.time() - t0) / 20 * 1000.0
     print('  100-card full refresh   : %.2f ms' % full_ms)
     print('  100-card incremental(1) : %.2f ms' % inc_ms)

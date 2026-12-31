@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import types
+from html.parser import HTMLParser
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -37,6 +38,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # out of test_manager.py into core/cph_*.py. The source-string assertions below
 # keep checking exactly the same code by reading the union of those files.
 _TM_SOURCE_PARTS = (
+    'core/cph_store.py',
+    'core/cph_run_spec.py',
     'core/cph_answers.py',
     'core/cph_compile.py',
     'core/cph_render.py',
@@ -59,6 +62,189 @@ def _tm_source():
         except Exception:
             pass
     return '\n'.join(parts)
+
+
+class _HTMLStructureProbe(HTMLParser):
+    """Parse rendered minihtml to verify structure, not string snippets.
+
+    Checks: every <a> has href, no <i> inside info chips, no bare text nodes
+    outside <a>/<span> (ignores <style> and pure whitespace/NBSP). Extracts
+    identity chip text and metric-cell texts for column-alignment checks.
+    """
+
+    def __init__(self):
+        HTMLParser.__init__(self, convert_charrefs=True)
+        self.open_tags = []
+        self.captures = []
+        self.bare_text = []
+        self.bad_anchors = []
+        self.italic_tags = 0
+        self.items = []
+
+    def handle_starttag(self, tag, attrs):
+        ad = dict(attrs)
+        cls = ad.get('class', '') or ''
+        tokens = cls.split()
+        self.open_tags.append(tag)
+        if tag == 'a' and not ad.get('href'):
+            self.bad_anchors.append(cls)
+        if tag == 'i':
+            self.italic_tags += 1
+        in_ident = any(c['kind'] == 'identity' for c in self.captures)
+        if tag == 'span' and ('metric-value' in tokens or 'metric-limit' in tokens):
+            self.captures.append({'kind': 'metric', 'cls': cls, 'tag': tag, 'parts': []})
+        elif tag in ('a', 'span') and 'test' in tokens and not in_ident:
+            self.captures.append({'kind': 'identity', 'cls': cls, 'tag': tag, 'parts': []})
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.open_tags) - 1, -1, -1):
+            if self.open_tags[i] == tag:
+                del self.open_tags[i:]
+                break
+        if self.captures and self.captures[-1]['tag'] == tag:
+            cap = self.captures.pop()
+            self.items.append((cap['kind'], cap['cls'], ''.join(cap['parts'])))
+
+    def handle_data(self, data):
+        if self.captures:
+            self.captures[-1]['parts'].append(data)
+        if ('style' not in self.open_tags and 'a' not in self.open_tags
+                and 'span' not in self.open_tags):
+            if data.strip(' \t\r\n\u00a0'):
+                self.bare_text.append(data)
+
+
+def _check_template_formats(root_dir):
+    """Flow-sensitive AST check: every template's {field} is supplied.
+
+    Tracks variables assigned from read_resource('<path>.html') per function
+    scope (not crossing nested functions) and merges candidate templates at
+    if/else joins. For each `.format(...)` call on such a variable, every
+    template that could be in the variable must have all of its fields in
+    the call's keyword arguments (extra kwargs are allowed by str.format).
+    Returns (checked_call_count, missing_descriptions).
+    """
+    tmpl_by_path = {}
+    for base, _, files in os.walk(os.path.join(root_dir, 'Highlight')):
+        for fn in files:
+            if not fn.endswith('.html'):
+                continue
+            full = os.path.join(base, fn)
+            rel = os.path.relpath(full, root_dir).replace(os.sep, '/')
+            fields = frozenset(f for _, f, _, _ in string.Formatter().parse(
+                io.open(full, encoding='utf-8').read()) if f)
+            tmpl_by_path[rel] = fields
+
+    def fields_for_arg(arg):
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            v = arg.value.replace(os.sep, '/')
+            matched = {f for path, f in tmpl_by_path.items() if path.endswith(v)}
+            return matched or None
+        return None
+
+    def is_res_call(val):
+        return (isinstance(val, ast.Call) and val.args and (
+            (isinstance(val.func, ast.Name) and val.func.id == 'read_resource')
+            or (isinstance(val.func, ast.Attribute) and val.func.attr == 'read_resource')))
+
+    def merge(s1, s2):
+        out = {k: set(v) for k, v in s1.items()}
+        for k, v in s2.items():
+            out[k] = out.get(k, set()) | set(v)
+        return out
+
+    missing = []
+    checked = [0]
+
+    def scan_calls(node, st, rel_py):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                continue
+            if (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                    and child.func.attr == 'format'):
+                kws = {k.arg for k in child.keywords if k.arg is not None}
+                has_star = any(k.arg is None for k in child.keywords)
+                cands = set()
+                obj = child.func.value
+                if isinstance(obj, ast.Name):
+                    cands = st.get(obj.id, set())
+                elif is_res_call(obj):
+                    cands = fields_for_arg(obj.args[0]) or set()
+                if cands and not has_star:
+                    checked[0] += 1
+                    for c in cands:
+                        lack = c - kws
+                        if lack:
+                            missing.append('%s:%d missing %s' % (
+                                rel_py, child.lineno, sorted(lack)))
+            scan_calls(child, st, rel_py)
+
+    def run_stmt(n, st, rel_py):
+        if isinstance(n, ast.If):
+            s_then, s_else = dict(st), dict(st)
+            run_block(n.body, s_then, rel_py)
+            run_block(n.orelse, s_else, rel_py)
+            st.clear()
+            st.update(merge(s_then, s_else))
+            return
+        if isinstance(n, (ast.For, ast.While)):
+            s_body = dict(st)
+            run_block(n.body, s_body, rel_py)
+            run_block(n.orelse, s_body, rel_py)
+            st.clear()
+            st.update(merge(st, s_body))
+            return
+        if isinstance(n, ast.With):
+            run_block(n.body, st, rel_py)
+            return
+        if isinstance(n, ast.Try):
+            branches = [dict(st) for _ in range(len(n.handlers) + 1)]
+            run_block(n.body, branches[0], rel_py)
+            for i, h in enumerate(n.handlers):
+                run_block(h.body, branches[i + 1], rel_py)
+            merged = branches[0]
+            for b in branches[1:]:
+                merged = merge(merged, b)
+            run_block(n.finalbody, merged, rel_py)
+            st.clear()
+            st.update(merged)
+            return
+        # Evaluate RHS .format() against pre-assignment state first (for
+        # `content = content.format(...)`, popping first hid the variable).
+        scan_calls(n, st, rel_py)
+        if isinstance(n, ast.Assign):
+            for tg in n.targets:
+                if isinstance(tg, ast.Name):
+                    if is_res_call(n.value):
+                        fs = fields_for_arg(n.value.args[0])
+                        st[tg.id] = set(fs) if fs else set()
+                    else:
+                        st.pop(tg.id, None)
+
+    def run_block(stmts, st, rel_py):
+        for n in stmts:
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                run_block(n.body, {}, rel_py)
+            elif isinstance(n, ast.ClassDef):
+                run_block(n.body, {}, rel_py)
+            else:
+                run_stmt(n, st, rel_py)
+
+    rel_files = []
+    for base, dirs, files in os.walk(root_dir):
+        dirs[:] = [d for d in dirs if d not in ('.git', '__pycache__', 'tests', 'tools')]
+        for fn in files:
+            if fn.endswith('.py'):
+                full = os.path.join(base, fn)
+                rel_files.append(os.path.relpath(full, root_dir))
+    for rel_py in sorted(rel_files):
+        full = os.path.join(root_dir, rel_py)
+        try:
+            tree = ast.parse(io.open(full, encoding='utf-8').read())
+        except Exception:
+            continue
+        run_block(tree.body, {}, rel_py)
+    return checked[0], missing
 
 
 
@@ -825,6 +1011,12 @@ def main():
     check('the detail cap is a named constant',
           '_DETAIL_DIFF_LIMIT' in _detail_src
           and 'ops[:_DETAIL_DIFF_LIMIT]' in _detail_src)
+    _trunc_marks = []
+    cmd.build_detail(0, detail_test, _trunc_marks)
+    _dim_marks = [row for row, kind in _trunc_marks if kind == 'dim']
+    check('diff truncation notice is its own dim-marked block, not mixed into diff lines',
+          len(_dim_marks) == 1 and 'dim' in tm.CphTestDetailViewCommand._DETAIL_LAYERS,
+          repr(_dim_marks))
     small_test = _DetailTest()
     small_test.expected_output = '1\n2\n3'
     small_test.stdout = '1\n9\n3'
@@ -1230,11 +1422,12 @@ def main():
     # card then hangs from the line before its block, because minihtml draws a
     # block phantom BELOW the line its region points at.
     check('each card hangs from the line before its block',
-          card_blocks[0]['start'] == 3
-          and all(b['start'] >= 3 for b in card_blocks),
+          card_blocks[0]['start'] == 2
+          and all(b['start'] >= 2 for b in card_blocks),
           str([(b['id'], b['start']) for b in card_blocks]))
-    check('the page reserves one empty line per phantom above the text',
-          card_text.startswith('\n\n\n'), repr(card_text[:6]))
+    check('the page reserves only two top anchor lines (jump merged into header)',
+          card_text.startswith('\n\n') and not card_text.startswith('\n\n\n'),
+          repr(card_text[:8]))
     _kinds = dict((b['id'], b.get('kind')) for b in card_blocks)
     check('the expected card is green and the differing actual card is red',
           _kinds.get('expected') == 'test-accept'
@@ -1551,9 +1744,13 @@ def main():
           not any(glyph in _card_html
                   for glyph in (u'\u25b8', u'\u25be', '&#9656;', '&#9662;')),
           _card_html[:120])
-    check('the detail card only uses classes the run card already has',
-          _class_tokens(_dcard_tpl) <= _class_tokens(_run_card_tpl),
-          str(sorted(_class_tokens(_dcard_tpl) - _class_tokens(_run_card_tpl))))
+    _css_text_art = _disk_resource('Highlight/test_styles.css')
+    _css_rules_art = re.sub(r'/\*.*?\*/', '', _css_text_art, flags=re.S)
+    _css_class_names = set(re.findall(r'\.([A-Za-z_][A-Za-z0-9_-]*)', _css_rules_art))
+    _allowed_classes = _css_class_names | _class_tokens(_run_card_tpl)
+    check('the detail card only uses classes styled by CSS',
+          _class_tokens(_dcard_tpl) <= _allowed_classes,
+          str(sorted(_class_tokens(_dcard_tpl) - _allowed_classes)))
     # v3.0.4: the cards were flat grey. They take the run card's colours now -
     # the identity chip carries the section's verdict tint and copy is the
     # purple "detail" action - and the labels sit on their own line inside the
@@ -1578,18 +1775,22 @@ def main():
     # spacing, and the span is what keeps minihtml from drawing bare anchor
     # text in the default (larger, proportional) UI font - the detail cards
     # came out nearly twice the height of a run card without it.
-    check('every chip keeps the run card\u0027s inner spacing',
+    check('every chip keeps the stylesheet 4px 8px padding (no 0px override)',
           '<span>{title}</span>' in _dcard_tpl
           and '<span>{copy_label}</span>' in _dcard_tpl
-          and 'padding:' in _dcard_tpl,
+          and 'padding: 0px' not in _dcard_tpl and 'padding: 4px 8px;' in _css_text_art,
           _dcard_tpl[:200])
-    check('the detail card is one .panel row of chips',
-          _card_html.count('class="panel"') == 1
-          and _card_html.count('<a class="') == 3,
-          _card_html[:200])
-    check('the detail card wraps its value in a config chip',
-          re.search(r'<a class="config"[^>]*>\s*<i class="runtime-info"',
-                    _card_html) is not None,
+    _dc_probe = _HTMLStructureProbe()
+    _dc_probe.feed(_card_html)
+    check('the detail card is one .panel row with two real links and a span value',
+          len(re.findall(r'class="panel(?:\s|")', _card_html)) == 1
+          and _card_html.count('<a ') == 2
+          and not _dc_probe.bad_anchors and not _dc_probe.italic_tags
+          and not _dc_probe.bare_text,
+          repr((_dc_probe.bad_anchors, _dc_probe.bare_text)))
+    check('the detail card renders its value in a span metric chip',
+          'metric-value' in _card_html and 'runtime-info' in _card_html
+          and '<i' not in _card_html,
           _card_html[:240])
     check('the card title is the only fold affordance',
           _card_html.count('detail-fold-input') == 1, _card_html[:200])
@@ -1678,13 +1879,17 @@ def main():
     # with the first section's card - the three of them were drawn on the same
     # row, which is the "this run and test 1 fight for the same line" report.
     # One empty line per phantom at the top of the page is what separates them.
-    _hp = _cc._header_phantom('<div class="panel">h</div>')
-    check('the badge card hangs from the second line, not the first',
-          _hp is not None and _hp.region.a == 1, str(_hp and _hp.region.a))
+    _hp = _cc._header_phantom('<div class="panel">h</div>',
+                              jump=['/tmp/a.cpp', 12, 'a.cpp:12'])
+    check('the combined header+jump phantom hangs on line 0 with the jump link inside',
+          _hp is not None and _hp.region.a == 0 and 'a.cpp:12' in _hp.content,
+          str(_hp and (_hp.region.a, _hp.content[-200:])))
     _page_anchors = [p.region.a for p in _cc.phantoms.updates[-1]]
+    _page_lines = [_cv.text[:a].count('\n') for a in _page_anchors]
     check('no two phantoms on the page hang from the same line',
-          len(set(_page_anchors)) == len(_page_anchors),
-          'anchors %r' % _page_anchors)
+          len(set(_page_anchors)) == len(_page_anchors)
+          and len(set(_page_lines)) == len(_page_lines),
+          'anchors %r lines %r' % (_page_anchors, _page_lines))
     # unfold 'expected' so the refresh check below has exactly two folds left
     _cc.run(None, action='fold', block='expected')
     _cc.run(None, action='fold', block='stderr')
@@ -2025,22 +2230,28 @@ def main():
     # warning about them.
     css_rules = re.sub(r'/\*.*?\*/', '', css_text, flags=re.S)
     for bad in ('opacity', 'word-break', 'cursor', 'margin-left: auto',
-                'line-height: none'):
+                'line-height: none', 'text-decoration', 'font-size', 'font-family'):
         check('the stylesheet does not use unsupported CSS: %s' % bad,
               bad not in css_rules, 'minihtml ignores it silently')
     check('the stylesheet rounds its chips',
           'border-radius' in css_text)
-    check('the stylesheet branches on the colour scheme',
-          'html.light' in css_text)
-    check('the stylesheet gives every verdict one of four semantic families',
+    check('the stylesheet has html.light and html.dark branches and hover states',
+          'html.light' in css_text and 'html.dark' in css_text and ':hover' in css_text)
+    check('the stylesheet gives every verdict one of four semantic families and 4.5 contrast',
           all(fam in css_text for fam in
-              ('min-contrast', 'verdict-AC', 'verdict-UKE')))
+              ('min-contrast', 'verdict-AC', 'verdict-UKE', '4.5')))
 
     # A verdict must be readable without colour: symbol + code, never colour
     # alone (twenty verdicts used to share six hues).
-    for vname in sorted(set(verdict.VERDICT_NAME.values())):
+    all_vnames = sorted(set(verdict.VERDICT_NAME.values()))
+    for vname in all_vnames:
         check('verdict %s has a non-colour cue' % vname,
               tm._verdict_symbol(vname) != '', vname)
+    check('all verdicts have DISTINCT non-colour symbols (greyscale safe)',
+          len({tm._verdict_symbol(v) for v in all_vnames}) == len(all_vnames),
+          repr(tm._VERDICT_SYMBOLS))
+    check('the dead hardcoded hex colour table is removed from VERDICTS',
+          all('color' not in v for v in verdict.VERDICTS.values()))
     check('the badge text carries the symbol and the code',
           tm._verdict_badge_text('AC').endswith('AC')
           and tm._verdict_badge_text('AC') != 'AC')
@@ -2124,22 +2335,200 @@ def main():
     # text in the default proportional UI font - "test 1" and the numbers came
     # out a size larger than the chips beside them.
     _hdr_tpl = _disk_resource('Highlight/test_detail_header.html')
-    check('the detail bar only uses classes the run card already has',
-          _class_tokens(_hdr_tpl) <= _class_tokens(_run_card_tpl),
-          str(sorted(_class_tokens(_hdr_tpl) - _class_tokens(_run_card_tpl))))
-    check('the detail bar is one .panel row of chips',
-          _bar.count('class="panel"') == 1 and _bar.count('<a class="') == 4,
+    check('the detail bar only uses classes styled by CSS',
+          _class_tokens(_hdr_tpl) <= _allowed_classes,
+          str(sorted(_class_tokens(_hdr_tpl) - _allowed_classes)))
+    _bar_probe = _HTMLStructureProbe()
+    _bar_probe.feed(_bar)
+    check('the detail bar has one real action link (close) and zero href-less anchors',
+          _bar.count('class="panel"') == 1 and len(re.findall(r'<a\b', _bar)) == 1
+          and not _bar_probe.bad_anchors,
           _bar[:200])
-    check('the detail bar wraps its values in a config chip',
-          re.search(r'<a class="config">\s*<i class="runtime-info"', _bar)
-          is not None
-          and re.search(r'<a class="config" style="display: inline;">\s*'
-                        r'<i class="memory-info"', _bar) is not None,
+    check('the detail bar renders values and limit references as span chips, no <i>/<a>',
+          '<i' not in _bar and 'metric-value' in _bar and 'metric-limit' in _bar,
           _bar[:240])
-    _outside = re.sub(r'<a class="[^"]*"[^>]*>.*?</a>', '', _bar, flags=re.S)
-    check('the detail bar has no text outside its chips',
-          re.sub(r'</?div[^>]*>', '', _outside).strip() == '',
-          _outside[:200])
+    check('the detail bar has no bare text outside its chips',
+          not _bar_probe.bare_text, repr(_bar_probe.bare_text))
+
+    # ---- spec 4.2 / 4.3 rendered card structure, tokens and column alignment ----
+    import tempfile as _tf_art
+    _art_settings_mod = importlib.import_module(pkg + '.core.cph_settings')
+    _art_model_mod = importlib.import_module(pkg + '.core.cph_model')
+    _art_ti_mod = importlib.import_module(pkg + '.Highlight.test_interface')
+    _art_s = _art_settings_mod.get_settings()
+    _saved_pt = _art_s.get('panel_theme', 'modern')
+    _saved_ps = _art_s.get('panel_style', 'full')
+    _keep_m_rr = _art_model_mod.read_resource
+    _keep_ti_rr = _art_ti_mod.read_resource
+    _art_tmp = _tf_art.mkdtemp(prefix='cph_art_align_')
+    try:
+        _art_model_mod.read_resource = _disk_resource
+        _art_ti_mod.read_resource = _disk_resource
+        _art_src = os.path.join(_art_tmp, 'align_case.cpp')
+        io.open(_art_src, 'w', encoding='utf-8').close()
+        _art_settings_mod.set_problem_limits(_art_src, 2000, 256)
+        _art_view = sys.modules['sublime'].View(
+            settings={'cph_run_source': _art_src,
+                      'syntax': 'Packages/C++/C++.sublime-syntax'})
+        check('limits lookup works on scratch run views via cph_run_source tag',
+              tuple(tm._limits_for(_art_view)) == (2000, 256),
+              repr(tm._limits_for(_art_view)))
+
+        for _theme in ('modern', 'rail'):
+            _art_s['panel_theme'] = _theme
+            _art_s['panel_style'] = 'full'
+            _probes, _rendered = [], []
+            for _idx, _vn in enumerate(('AC', 'WA', 'TLE', 'RE')):
+                _c = tm.CphTestManagerCommand.Test('1\n')
+                _c.verdict = verdict.get_verdict_by_name(_vn)
+                _c.rtcode = '0' if _vn != 'RE' else '-11'
+                _c.runtime = (12, 1990, 2050, 8)[_idx]
+                _c.memory = (4, 12, 250, 9)[_idx]
+                _c.stdout = '1' if _vn in ('AC', 'TLE') else '2'
+                _c.expected_output = '1'
+                if _vn == 'RE':
+                    _c.crash_path = _art_src
+                    _c.crash_lineno = 3
+                _ph = _c.get_config(_idx, 0, lambda *a: None, _c.stdout, _art_view)
+                _probe = _HTMLStructureProbe()
+                _probe.feed(_ph.content)
+                _probes.append(_probe)
+                _rendered.append(_ph.content)
+
+            _clean_struct = all(not p.bad_anchors and not p.bare_text and p.italic_tags == 0
+                                and 'padding: 0px' not in h for p, h in zip(_probes, _rendered))
+            check('%s cards have zero href-less anchors, <i>, bare text or 0px chip override' % _theme,
+                  _clean_struct,
+                  repr([(p.bad_anchors, p.bare_text) for p in _probes if p.bad_anchors or p.bare_text]))
+
+            _id_widths = []
+            _metric_shapes = []
+            for p in _probes:
+                _ids = [txt for kind, _, txt in p.items if kind == 'identity']
+                _mets = [txt for kind, _, txt in p.items if kind == 'metric']
+                _a, _w = tm._count_text_units(_ids[0] if _ids else '')
+                _id_widths.append(_a + 2 * _w)
+                _metric_shapes.append(tuple(len(x) for x in _mets) if len(_mets) == 4 else tuple())
+            check('%s identity and 4 metric columns are fixed-width aligned across verdicts' % _theme,
+                  len(set(_id_widths)) == 1 and len(set(_metric_shapes)) == 1
+                  and bool(_metric_shapes[0]) and all(n > 0 for n in _metric_shapes[0]),
+                  'id_widths=%r metric_shapes=%r' % (_id_widths, _metric_shapes))
+            _m0 = [txt for kind, _, txt in _probes[0].items if kind == 'metric']
+            check('%s cards render /2000ms and /256MB dim limit references' % _theme,
+                  '/2000ms' in _m0[1] and '/256MB' in _m0[3] and '4\xa0MB' in _m0[2],
+                  repr(_m0))
+            _re_html = _rendered[3]
+            _ac_html = _rendered[0]
+            check('%s jump chip appears on RE (with location) and not on AC' % _theme,
+                  'test-jump' in _re_html and 'display: inline;' in _re_html
+                  and 'display: none; color: var(--redish);" href="test-jump"' in _ac_html,
+                  're/ac jump visibility')
+
+        # classic theme and panel_style=classic still render without KeyError.
+        _art_s['panel_theme'] = 'classic'
+        _c0 = tm.CphTestManagerCommand.Test('1\n')
+        _c0.verdict = verdict.get_verdict_by_name('AC')
+        _ok_classic = bool(_c0.get_config(0, 0, lambda *a: None, '', _art_view).content)
+        _art_s['panel_theme'] = 'modern'
+        _art_s['panel_style'] = 'classic'
+        _ok_compact = bool(_c0.get_config(0, 0, lambda *a: None, '', _art_view).content)
+        check('classic panel_theme and legacy panel_style=classic both render cleanly',
+              _ok_classic and _ok_compact)
+    finally:
+        _art_s['panel_theme'] = _saved_pt
+        _art_s['panel_style'] = _saved_ps
+        _art_model_mod.read_resource = _keep_m_rr
+        _art_ti_mod.read_resource = _keep_ti_rr
+        shutil.rmtree(_art_tmp, ignore_errors=True)
+
+    # RunSpec applies limits, IO mode, stderr and output cap consistently.
+    _rs_mod = importlib.import_module(pkg + '.core.cph_run_spec')
+    class _FakeMgrSpec(object):
+        def __init__(self):
+            self.calls = []
+        def set_io_spec(self, spec, *a): self.calls.append(('io', spec['mode']))
+        def set_separate_stderr(self, v): self.calls.append(('stderr', bool(v)))
+        def set_output_limit(self, v): self.calls.append(('cap', v))
+        def set_time_limit(self, v): self.calls.append(('tl', v))
+        def set_memory_limit(self, v): self.calls.append(('ml', v))
+    _fm = _FakeMgrSpec()
+    _spec = _rs_mod.RunSpec('x.cpp', time_limit_ms=1234, memory_limit_mb=99,
+                            io_spec={'mode': 'files', 'input': 'a.in', 'output': 'a.out'},
+                            separate_stderr=True, output_limit=4096,
+                            float_tolerance=0.01, regard_pe_as_ac=True)
+    _spec.apply_to_manager(_fm)
+    check('RunSpec applies time/memory/IO/stderr/output-cap to manager in one place',
+          dict((k, v) for k, v in _fm.calls if k != 'io') == {
+              'stderr': True, 'cap': 4096, 'tl': 1234, 'ml': 99}
+          and ('io', 'files') in _fm.calls and _spec.float_tolerance == 0.01
+          and _spec.regard_pe_as_ac is True, repr(_fm.calls))
+
+    # Real only_ids incremental: unchanged structure touches only target slots;
+    # a slot insertion shifts later slots without leaving stale card contents.
+    _inc_panel_cls = tm.CphTestManagerCommand
+    _inc_mgr = _inc_panel_cls.__new__(_inc_panel_cls)
+    _inc_view = sys.modules['sublime'].View()
+    _inc_mgr.view = _inc_view
+    _inc_cards = []
+    for _i in range(4):
+        _cd = _inc_cards_mod = _inc_panel_cls.Test('input_%d\n' % _i)
+        _cd.rtcode = '1'
+        _cd.fold = False
+        _cd.verdict = verdict.get_verdict_by_name('WA')
+        _inc_cards.append(_cd)
+    _inc_tester = make_tester(_inc_cards)
+    _inc_tester.prog_out = ['out_%d' % i for i in range(4)]
+    _inc_tester.test_iter = 4
+    _inc_mgr.tester = _inc_tester
+    _inc_mgr.on_test_action = lambda *a, **k: None
+    _inc_mgr.on_accdec_action = lambda *a, **k: None
+    _inc_mgr.schedule_auto_fit_panel_width = lambda *a, **k: None
+    _inc_mgr.update_summary_bar = lambda *a, **k: None
+    _inc_mgr.test_phantoms = []
+
+    _orig_gc = _inc_panel_cls.Test.get_config
+
+    def _sentinel_config(self, i, pt, *a, **k):
+        _sb = sys.modules['sublime']
+        return _sb.Phantom(_sb.Region(0), 'CARD_%d' % i, 0)
+
+    try:
+        _inc_panel_cls.Test.get_config = _sentinel_config
+        _inc_mgr.test_phantoms = []
+        _inc_mgr._slot_plan_cache = None
+        _inc_mgr.update_configs()
+
+        # Pure card 1 content update (length unchanged) must touch only slot 1.
+        _update_log = []
+        _ph_list = list(_inc_mgr.test_phantoms)
+        for _slot, _ps in enumerate(_ph_list):
+            _orig_up = _ps.update
+            def _wrap_up(phs, _fn=_orig_up, _s=_slot):
+                _update_log.append(_s)
+                return _fn(phs)
+            _ps.update = _wrap_up
+        _inc_tester.tests[1].runtime = 999
+        _inc_mgr.update_configs(only_ids=[1])
+        check('incremental refresh with unchanged structure updates ONLY target PhantomSet',
+              _update_log == [1], 'updates=%r' % (_update_log,))
+
+        # Card 0 gains an accept chip (rtcode 1 -> 0, non-empty output): an extra
+        # slot appears after card 0, shifting every later slot by one. Even when
+        # only card 2 was requested, every visible slot must hold its right card.
+        _inc_tester.tests[0].rtcode = '0'
+        _inc_mgr.update_configs(only_ids=[2])
+        _visible_cards = []
+        for _ps in _inc_mgr.test_phantoms:
+            for _ph in getattr(_ps, 'phantoms', []):
+                _content = getattr(_ph, 'content', '')
+                if isinstance(_content, str) and _content.startswith('CARD_'):
+                    _visible_cards.append(int(_content.split('_')[1]))
+        check('incremental refresh after an earlier card gains an accdec slot has zero stale/duplicate cards',
+              sorted(_visible_cards) == [0, 1, 2, 3]
+              and _visible_cards == sorted(_visible_cards),
+              repr(_visible_cards))
+    finally:
+        _inc_panel_cls.Test.get_config = _orig_gc
 
     # A leaked MemorySampler used to poll a dead pid for the whole session.
     # Use an impossible pid plus a tiny interval and a hard cap on how long a
@@ -6636,19 +7025,50 @@ def main():
                           encoding='utf-8').read()
     _pm_hardening = open(os.path.join(ROOT, 'Modules', 'ProcessManager.py'),
                          encoding='utf-8').read()
-    check('stress timeout uses a monotonic clock and process groups',
+    _st_h_mod = importlib.import_module(pkg + '.cph_stress')
+    _cp_h_mod = importlib.import_module(pkg + '.core.cph_proc')
+    _kill_spy = []
+    _orig_cp_kill = _cp_h_mod.kill_tree
+    try:
+        _cp_h_mod.kill_tree = lambda p, grace=0.0: _kill_spy.append(p)
+        _st_sentinel = object()
+        _st_h_mod._kill_tree(_st_sentinel)
+    finally:
+        _cp_h_mod.kill_tree = _orig_cp_kill
+    check('stress timeout uses a monotonic clock and guarded tree cleanup',
           'time.monotonic() + timeout' in _stress_hardening
-          and 'os.killpg(pid, signal.SIGKILL)' in _stress_hardening
-          and 'start_new_session=(os.name != \'nt\')' in _stress_hardening)
+          and 'start_new_session=(os.name != \'nt\')' in _stress_hardening
+          and _kill_spy == [_st_sentinel], repr(_kill_spy))
     check('calibration compilation has a timeout and tree cleanup',
           'communicate(timeout=30)' in _cal_hardening
           and 'def _kill_process_tree(proc):' in _cal_hardening
           and 'start_new_session=(os.name != \'nt\')' in _cal_hardening)
     check('file-IO output directories are always cleaned',
           'finally:\n\t\t\t# Clean up even when the program failed' in _pm_hardening)
-    check('process termination escalates after the group leader exits',
-          'os.killpg(pgid, signal.SIGKILL)' in _pm_hardening
-          and 'deadline = time.monotonic() + 0.6' in _pm_hardening)
+    _pm_h_mod = importlib.import_module(pkg + '.Modules.ProcessManager')
+    class _LiveFakeProc(object):
+        pid = 987654
+        def __init__(self):
+            self.killed = 0
+        def poll(self):
+            return None
+        def kill(self):
+            self.killed += 1
+    _fp_term = _LiveFakeProc()
+    _pm_inst = _pm_h_mod.ProcessManager.__new__(_pm_h_mod.ProcessManager)
+    _pm_inst.is_run = True
+    _pm_inst.terminated = False
+    _pm_inst.process = _fp_term
+    _pm_inst._live_keys = set()
+    _term_spy = []
+    try:
+        _cp_h_mod.kill_tree = lambda p, grace=0.0: _term_spy.append((p, grace))
+        _pm_inst.terminate()
+    finally:
+        _cp_h_mod.kill_tree = _orig_cp_kill
+    check('process termination uses guarded SIGTERM/SIGKILL escalation (0.6s grace)',
+          _term_spy == [(_fp_term, 0.6)] and _pm_inst.terminated is True
+          and _pm_inst.is_run is False, repr(_term_spy))
 
     # --- more findings from the channel reviewer ---
     # 5. messages.json keys must be "install" or a full semantic version;
@@ -8338,50 +8758,7 @@ def main():
     # like it displayed them and nobody could tell from the panel. Pair each
     # read_resource('Highlight/x.html') with the .format() that follows it in
     # the same function and require every keyword to exist in the template.
-    _fmt_orphans = []
-    _tmpl_dir = os.path.join(ROOT, 'Highlight')
-    _templates = {}
-    for _tfile in os.listdir(_tmpl_dir):
-        if _tfile.endswith('.html'):
-            _templates[_tfile] = set(
-                f for _, f, _, _ in string.Formatter().parse(
-                    io.open(os.path.join(_tmpl_dir, _tfile),
-                            encoding='utf-8').read())
-                if f)
-    for _mname in ('test_manager.py', 'test_edit.py', 'cph_html.py',
-                   'Highlight/test_interface.py'):
-        _mpath = os.path.join(ROOT, _mname)
-        if not os.path.exists(_mpath):
-            continue
-        try:
-            _mtree = ast.parse(io.open(_mpath, encoding='utf-8').read())
-        except SyntaxError:
-            continue
-        for _mfunc in [n for n in ast.walk(_mtree)
-                       if isinstance(n, (ast.FunctionDef, ast.Module))]:
-            _calls = []
-            for _c in ast.walk(_mfunc):
-                if not isinstance(_c, ast.Call):
-                    continue
-                _f_name = getattr(_c.func, 'id', None) or getattr(_c.func, 'attr', None)
-                if _f_name == 'read_resource' and _c.args and \
-                        isinstance(getattr(_c.args[0], 'value', None), str):
-                    _calls.append(('res', _c.lineno,
-                                   os.path.basename(_c.args[0].value)))
-                elif _f_name == 'format' and _c.keywords:
-                    _calls.append(('fmt', _c.lineno,
-                                   [k.arg for k in _c.keywords]))
-            _calls.sort(key=lambda x: x[1])
-            _current = None
-            for _kind, _line, _payload in _calls:
-                if _kind == 'res':
-                    _current = _payload
-                elif _current in _templates:
-                    _missing = [k for k in _payload if k not in _templates[_current]]
-                    if _missing:
-                        _fmt_orphans.append('%s:%d %s -> %s' % (
-                            _mname, _line, _current, ','.join(_missing)))
-                    _current = None
+    _tmpl_fmt_checked, _fmt_orphans = _check_template_formats(ROOT)
     # --- a listener whose handlers live only on a mixin never loads -------
     # Sublime decorates an EventListener's handlers through
     # cls.__dict__[method_name], so a handler inherited from a mixin raises
@@ -8443,8 +8820,9 @@ def main():
           not _eh_missing,
           ', '.join(sorted(set(_eh_missing))[:6]))
 
-    check('every value a template is handed actually renders',
-          not _fmt_orphans, '; '.join(sorted(set(_fmt_orphans))[:8]))
+    check('every template placeholder is supplied by its .format() call (all branches, core+root)',
+          not _fmt_orphans and _tmpl_fmt_checked >= 9,
+          'checked=%d: %s' % (_tmpl_fmt_checked, '; '.join(sorted(set(_fmt_orphans))[:8])))
 
     # The compile chip and the first test card both anchored at Region(0), and
     # the card refresh erased a compile failure the user had not seen yet.
@@ -9889,10 +10267,28 @@ def main():
               and 'capture_truncated' not in _stress_sess)
     finally:
         _stress_mod.get_settings = _keep_stress_settings
-    _stress_src = open(os.path.join(ROOT, 'cph_stress.py'),
-                       encoding='utf-8').read()
+    class _ExitedProcSpy(object):
+        pid = 424242
+        def __init__(self):
+            self.kills = 0
+        def poll(self):
+            return 0
+        def kill(self):
+            self.kills += 1
+        def wait(self, timeout=None):
+            return 0
+    _dead_spies = [_ExitedProcSpy() for _ in range(5)]
+    _cs_m = importlib.import_module(pkg + '.core.cph_checker')
+    _cal_m = importlib.import_module(pkg + '.core.cph_calibrate')
+    _doc_m = importlib.import_module(pkg + '.cph_doctor')
+    _pm_obj_dead = _pm_h_mod.ProcessManager.__new__(_pm_h_mod.ProcessManager)
+    for _fn, _sp in zip(
+            [_stress_mod._kill_tree, _cs_m._reap, _cal_m._kill_process_tree,
+             _doc_m._kill_probe_tree, lambda p: _pm_obj_dead._kill_tree(p)],
+            _dead_spies):
+        _fn(_sp)
     check('stress kills skip an already-reaped PID',
-          'if proc.poll() is not None:' in _stress_src)
+          all(sp.kills == 0 for sp in _dead_spies), repr([sp.kills for sp in _dead_spies]))
 
     # --- the detail tab is identified by source, not only by its name -----
     check('detail tabs carry the source they belong to',
@@ -10184,17 +10580,36 @@ def main():
     _pm_src_fix2 = _chk_src(os.path.join('Modules', 'ProcessManager.py'))
 
     # C-1: _reap must never killpg the plugin host's own group.
-    check('_reap guards killpg with a group-leader check',
-          'pgid == pid' in _checker_src
-          and 'os.killpg(pgid, signal.SIGKILL)' in _checker_src
+    _cp_rsrc = open(os.path.join(ROOT, 'core', 'cph_proc.py'), encoding='utf-8').read()
+    _reap_live_spy = []
+    try:
+        _cp_h_mod.kill_tree = lambda p, grace=0.0: _reap_live_spy.append(p)
+        _live_probe = _ExitedProcSpy()
+        _live_probe.poll = lambda: None
+        _cs_m._reap(_live_probe)
+        _dead_probe = _ExitedProcSpy()
+        _cs_m._reap(_dead_probe)
+    finally:
+        _cp_h_mod.kill_tree = _orig_cp_kill
+    check('_reap delegates to guarded kill_tree and checks poll() first',
+          _reap_live_spy == [_live_probe]
+          and 'os.getpgrp()' in _cp_rsrc and '_valid_group' in _cp_rsrc
           and 'start_new_session' in _checker_src,
-          'a timeout on a checker spawned without its own session killed Sublime')
+          'unified kill_tree must refuse to signal the host process group')
     check('interactor spawns get their own session',
           _inter_src.count('start_new_session') >= 2,
           'the interactor compile and process must not share the host group')
+    _gdb_kills = []
+    try:
+        _cp_h_mod.kill_tree = lambda p, grace=0.0: _gdb_kills.append(p)
+        _gdb_marker = object()
+        _gdb_m = importlib.import_module(pkg + '.core.cph_gdb_trace')
+        _gdb_m._kill_tree(_gdb_marker)
+    finally:
+        _cp_h_mod.kill_tree = _orig_cp_kill
     check('gdb replay kills the debuggee tree',
-          'start_new_session' in _gdb_src and 'pgid == proc.pid' in _gdb_src,
-          'a looping debuggee survived a gdb timeout')
+          _gdb_kills == [_gdb_marker] and 'start_new_session' in _gdb_src,
+          'gdb timeout kill must go through guarded group/tree cleanup')
 
     # C-2 / M-1: stress replay wraps the exe into argv and honours exit codes.
     check('replay generator is wrapped into argv',
@@ -10792,7 +11207,8 @@ def main():
           and "get_status('process_status')" in _auto_src2)
     _int_src2 = _chk_src('core/cph_interactive.py')
     check('the interactive watchdog starts at the process spawn',
-          "getattr(solution, 'spawn_time', None) or started" in _int_src2)
+          "solution_started = getattr(solution, 'spawn_time', None) or time.monotonic()" in _int_src2
+          and 'time_limit_ms=time_limit_ms' in _int_src2)
     check('the interactive solution always talks over stdin',
           "solution.set_io_spec({'mode': 'stdin'})" in _int_src2)
     _man_src2 = _chk_src('cph_manual.py')
@@ -10897,9 +11313,10 @@ def main():
         import test_p0
         _self_mod = sys.modules[__name__]
         _self_mod._LOADED_PKG = pkg
-        p0_checks, p0_fails = test_p0.run_p0_checks(_self_mod)
-        for label in p0_fails:
-            check('P0 suite: ' + label, False)
+        # test_p0 routes every individual behavior check through rt.check(),
+        # so P0 checks count in the suite total and report their own label.
+        test_p0.run_p0_checks(_self_mod)
+        check('P0 behaviour suite ran to completion', True)
     except Exception as exc:
         import traceback as _tb
         _tb.print_exc()
@@ -10937,8 +11354,9 @@ def main():
             open(_pch_info[2], 'w').close()
             open(_pch_info[3], 'w').close()
             _pch_aug = pch.augment(_std_cmd, 'a.cpp')
-            check('PCH on with a cached .gch appends -include <header>',
-                  _pch_aug == _std_cmd + ' -include "%s"' % _pch_info[2],
+            _exp_pch_flag = pch.include_flag(_pch_info[0], _pch_info[2], _pch_info[3])
+            check('PCH on with a cached PCH appends the compiler PCH flag',
+                  _pch_aug == _std_cmd + ' ' + _exp_pch_flag,
                   _pch_aug)
         finally:
             os.environ.pop('CPH_PCH_DIR', None)

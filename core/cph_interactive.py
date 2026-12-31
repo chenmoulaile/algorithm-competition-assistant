@@ -32,11 +32,14 @@ from .cph_checker import (EXIT_CODES, decode_output, hidden_startupinfo,
 from .cph_i18n import t
 from .cph_state import register_live, unregister_live
 
+from .cph_locks import LockedDict
+
 #: interactor 路径 -> (mtime, exe)
-_compiled = {}
+_compiled = LockedDict()
 #: path -> (mtime, error): a failed build is not retried for the same source
 #: mtime, so a broken interactor cannot freeze every run with a compile.
-_failed = {}
+_failed = LockedDict()
+_build_lock = threading.RLock()
 #: How long the solution may keep running after the interactor has exited
 #: and judged, before the run stops waiting for it.
 _INTERACTOR_GRACE_SECONDS = 1.5
@@ -162,6 +165,12 @@ def _is_binary(path):
 
 
 def executable(cfg):
+	"""Path of the runnable interactor; one build per interactor at a time."""
+	with _build_lock:
+		return _executable(cfg)
+
+
+def _executable(cfg):
 	"""Path of the runnable interactor, compiling it on first use.
 
 	Returns (path, error_message); error_message is '' on success.
@@ -314,29 +323,32 @@ def _start_interactive_pumps(solution, interactor, stop, collected):
 	def pump_solution():
 		"""选手 -> interactor（同时留一份给面板显示）。
 
-		成块搬运（4096）：read(bfsize) 的语义是"有数据即返回"，所以块
-		大小只影响圈数，不影响交互性；逐字节那版每次对话行要跑上千圈。
+		成块搬运（4096）。ProcessManager._cap() 在达到 max_output_bytes 后会
+		返回 '' 但仍在读管道——这里的 '' 不能当作 EOF 停止抽干，否则选手继续
+		输出时堵满管道被判 TLE，截断本应得到的 OLE 就丢了。
 		"""
 		while not stop.is_set():
 			try:
 				chunk = solution.read(bfsize=4096)
 			except Exception:
 				return
-			if not chunk:
-				# The solution said its last word: pass the EOF on to the
-				# interactor, whose readline()/cin loop would otherwise
-				# wait forever and push the whole dialogue to the deadline.
+			if chunk:
+				collected['solution'].append(chunk)
+				try:
+					interactor.stdin.write(chunk.encode('utf-8', 'replace'))
+					interactor.stdin.flush()
+				except Exception:
+					return
+				continue
+			eof = getattr(solution, '_read_eof', None)
+			exited = solution.is_stopped() is not None
+			if eof is True or (eof is None and exited):
 				try:
 					interactor.stdin.close()
 				except Exception:
 					pass
 				return
-			collected['solution'].append(chunk)
-			try:
-				interactor.stdin.write(chunk.encode('utf-8', 'replace'))
-				interactor.stdin.flush()
-			except Exception:
-				return
+			time.sleep(0.005)
 
 	def pump_interactor():
 		"""interactor -> 选手。"""
@@ -394,21 +406,22 @@ def _start_interactive_pumps(solution, interactor, stop, collected):
 
 
 def _wait_interactive_dialogue(interactor, solution, cancel,
-							   solution_deadline, deadline):
+							   solution_deadline, deadline, timing=None):
 	"""Wait for the dialogue to finish, time out, or be cancelled."""
 	timed_out = False
 	solution_timed_out = False
 	cancelled = False
 	interactor_done_at = None
 	while True:
-		if interactor.poll() is not None and solution.is_stopped() is not None:
+		i_rc = interactor.poll()
+		s_rc = solution.is_stopped()
+		if s_rc is not None and timing is not None and 'solution_end' not in timing:
+			timing['solution_end'] = time.monotonic()
+		if i_rc is not None and s_rc is not None:
 			break
-		if interactor.poll() is not None:
-			# The interactor has judged and exited, but a solution that ignores
-			# the EOF the pump forwards never exits on its own. Without a grace
-			# window the loop ran to the wall deadline and the TLE branch below
-			# overwrote the verdict the interactor had already given - an AC or a
-			# WA reported as TLE.
+		if i_rc is not None:
+			# The interactor judged and exited; allow a short grace for the
+			# solution to see EOF and exit, then keep the interactor verdict.
 			if interactor_done_at is None:
 				interactor_done_at = time.monotonic()
 			elif (time.monotonic() - interactor_done_at
@@ -418,8 +431,8 @@ def _wait_interactive_dialogue(interactor, solution, cancel,
 			cancelled = True
 			break
 		if (solution_deadline is not None
-			and time.monotonic() > solution_deadline
-			and solution.is_stopped() is None):
+			and time.monotonic() >= solution_deadline
+			and s_rc is None):
 			solution_timed_out = True
 			try:
 				solution.terminate()
@@ -427,26 +440,44 @@ def _wait_interactive_dialogue(interactor, solution, cancel,
 				pass
 			_reap(interactor)
 			break
-		if time.monotonic() > deadline:
+		if time.monotonic() >= deadline:
 			timed_out = True
 			break
-		time.sleep(0.01)
+		time.sleep(0.005)
+	if timing is not None:
+		timing['loop_end'] = time.monotonic()
 	return timed_out, solution_timed_out, cancelled
+
+
+def _solution_runtime_ms(solution, solution_started, timing):
+	"""Solution lifetime from its spawn to observed exit, excluding joins."""
+	measured = getattr(solution, 'runtime_ms', None)
+	try:
+		if callable(measured):
+			value = measured()
+			if value is not None:
+				return int(value)
+	except Exception:
+		pass
+	end_stamp = (timing.get('solution_end') or getattr(solution, 'exit_time', None)
+				 or timing.get('loop_end') or time.monotonic())
+	return max(0, int((end_stamp - solution_started) * 1000))
+
+
+def _stop_and_join_pumps(stop, threads):
+	stop.set()
+	for thread in threads or ():
+		thread.join(timeout=1.0)
 
 
 def _finish_interactive_result(result, solution, interactor, memory,
 							   runtime, solution_err, solution_output,
 							   interactor_output, interactor_error,
 							   cancelled, solution_timed_out, timed_out,
-							   memory_limit_mb):
+							   memory_limit_mb, time_limit_ms=None):
 	"""Apply the judge kernel and fill the result of a finished dialogue."""
 	code = interactor.poll()
 	solution_code = solution.is_stopped()
-	# Single judge kernel (docs/REFACTOR_SPEC.md sec 2): the interactor's
-	# exit code is the output verdict, but the same objective rules run
-	# first and in the same order as get_verdict_by_code (stop -> timeout
-	# -> solution crash -> memory -> crash text). stdout is the dialogue
-	# of the protocol and never a crash signature; only stderr is.
 	verdict_obj = judge_interactive_run(
 		code, solution_code,
 		cancelled=cancelled,
@@ -456,26 +487,27 @@ def _finish_interactive_result(result, solution, interactor, memory,
 		solution_stderr=solution_err,
 		solution_stdout=solution_output,
 		output_capped=bool(getattr(solution, 'output_capped', False)),
+		runtime=runtime, time_limit_ms=time_limit_ms,
 	)
 	verdict = verdict_obj['name']
 
 	result.update(
-		rtcode=code, stdout=solution_output, stderr=solution_err,
+		rtcode=code, solution_rtcode=solution_code,
+		stdout=solution_output, stderr=solution_err,
 		runtime=runtime, memory=memory,
 		verdict=verdict_obj,
 		interactor_output=interactor_output,
 	)
-	if verdict in ('wrong_answer', 'presentation_error',
-				   'partially_correct', 'unknown_error', 'runtime_error'):
-		# The interactor's own message is the only explanation available:
-		# prefer its stderr (that is where testlib writes quitf), and fall
-		# back to the prompts it sent when it stayed silent.
+	# verdict_obj['name'] is the SHORT code ('WA', 'PE', ...), not the long
+	# key ('wrong_answer'). Comparing against long names never matched, so
+	# the interactor's quitf message was dropped from every WA result.
+	if verdict in ('WA', 'PE', 'PC', 'UKE') or (verdict == 'RE' and interactor_error):
 		result['message'] = (interactor_error or interactor_output.strip())[-1000:]
 
 
 def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 			 cwd=None, cancel=None, register_kill=None, wall_time_limit_ms=None,
-			 memory_limit_mb=None, output_limit=0):
+			 memory_limit_mb=None, output_limit=None):
 	"""Run one interaction and return a result dict.
 
 	Same shape as cph_parallel._run_one so the panel code can be shared:
@@ -507,13 +539,11 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 	live_key = None
 	procs = {'solution': None, 'interactor': None, 'live_key': None}
 	stop = threading.Event()
+	threads = []
+	timing = {}
 	collected = {'solution': [], 'interactor': [], 'interactor_err': []}
 
 	try:
-		# Inside the try on purpose: a failure here (a full disk, a read-only
-		# temp root) used to escape run_case before the finally that owns the
-		# cleanup, so the directory leaked and the pool's worker thread died
-		# with it.
 		workdir = tempfile.mkdtemp(prefix='cph-interactor-')
 		in_path = os.path.join(workdir, 'input.txt')
 		out_path = os.path.join(workdir, 'output.txt')
@@ -522,52 +552,49 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 		_write(out_path, '')
 		_write(ans_path, answer_text)
 
+		if output_limit is None:
+			try:
+				from .cph_settings import get_settings
+				output_limit = int(get_settings().get('max_output_bytes', 0) or 0)
+			except Exception:
+				output_limit = 0
 		solution = _open_interactive_solution(
 			procs, make_solution, time_limit_ms, memory_limit_mb,
 			output_limit, register_kill)
+		wall_started = time.monotonic()
 		interactor, live_key = _spawn_interactor(
 			procs, exe, cwd, in_path, out_path, ans_path, register_kill)
 
-		started = time.monotonic()
 		solution.run_file()
+		# Judge clock: contestant spawn moment, never the pre-spawn interactor
+		# setup or the pump teardown below (docs/REFACTOR_SPEC.md sec 2).
+		solution_started = getattr(solution, 'spawn_time', None) or time.monotonic()
 
 		threads = _start_interactive_pumps(solution, interactor, stop,
 										   collected)
 
-		# Overall wall clock may be wider than the solution's own limit: the
-		# interactor has its own (default 20s) budget for the dialogue.
 		limit_s = float(wall_time_limit_ms or time_limit_ms or 10000) / 1000.0
-		deadline = started + limit_s + _GRACE_SECONDS
-		# The solution's OWN limit, enforced separately: set_time_limit only
-		# stores the number and the interactor's wall clock is much wider, so
-		# a solution that ran 3x over its limit could still be judged AC.
+		deadline = wall_started + limit_s + _GRACE_SECONDS
 		solution_deadline = None
 		if time_limit_ms:
-			# From the moment the process came to life, like serial and
-			# parallel: charging Windows spawn time (tens of ms) to the
-			# solution flipped near-limit ACs into TLE.
-			clock_start = getattr(solution, 'spawn_time', None) or started
-			solution_deadline = clock_start + float(time_limit_ms) / 1000.0 + _GRACE_SECONDS
+			# 50 ms is only the kill-notice allowance; judge_interactive ALSO
+			# checks measured runtime > time_limit_ms, so a run finishing in
+			# that slack over the limit is still judged TLE, never AC.
+			solution_deadline = solution_started + float(time_limit_ms) / 1000.0 + 0.05
 		timed_out, solution_timed_out, cancelled = _wait_interactive_dialogue(
-			interactor, solution, cancel, solution_deadline, deadline)
+			interactor, solution, cancel, solution_deadline, deadline,
+			timing=timing)
+		runtime = _solution_runtime_ms(solution, solution_started, timing)
 
-		stop.set()
-		if cancelled or timed_out:
-			# Kill first, then join: a pump blocked in read() only sees EOF
-			# once the process is gone. Joining before the kill cost every
-			# timed-out dialogue a full second of the join timeout.
+		if cancelled or timed_out or solution_timed_out:
 			try:
 				solution.terminate()
 			except Exception:
 				pass
 			_reap(interactor)
-		# The pumps may still be inside read1() holding the interactor's last
-		# quitf line. Reading the transcript before they have seen EOF lost
-		# exactly the message a WA needs (testlib writes it just before it
-		# exits).
-		for thread in threads:
-			thread.join(timeout=1.0)
-		runtime = int((time.monotonic() - started) * 1000)
+		# Drain the last quitf line before reading interactor_error. Runtime
+		# was already stamped above, before any pump join could delay it.
+		_stop_and_join_pumps(stop, threads)
 		solution_output = ''.join(collected['solution'])
 		interactor_output = ''.join(collected['interactor'])
 		interactor_error = ''.join(collected['interactor_err']).strip()
@@ -581,7 +608,7 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 		_finish_interactive_result(
 			result, solution, interactor, memory, runtime, solution_err,
 			solution_output, interactor_output, interactor_error, cancelled,
-			solution_timed_out, timed_out, memory_limit_mb)
+			solution_timed_out, timed_out, memory_limit_mb, time_limit_ms)
 	except Exception as e:
 		result['error'] = '%s: %s' % (type(e).__name__, e)
 		result['verdict'] = get_verdict('unknown_error')
@@ -605,13 +632,15 @@ def run_case(make_solution, exe, input_text, answer_text, time_limit_ms,
 						release()
 			except Exception:
 				pass
-		try:
-			for name in os.listdir(workdir):
-				try:
-					os.remove(os.path.join(workdir, name))
-				except Exception:
-					pass
-			os.rmdir(workdir)
-		except Exception:
-			pass
+		_stop_and_join_pumps(stop, threads)
+		if workdir:
+			try:
+				for name in os.listdir(workdir):
+					try:
+						os.remove(os.path.join(workdir, name))
+					except Exception:
+						pass
+				os.rmdir(workdir)
+			except Exception:
+				pass
 	return result

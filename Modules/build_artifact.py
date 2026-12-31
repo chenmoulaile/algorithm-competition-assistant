@@ -16,6 +16,8 @@ compiler just wrote fixes every one of those paths at once.
 import os
 import re
 
+from ..core.cph_locks import LockedDict
+
 #: `-o "some name.exe"` (quoted first: the name may contain spaces).
 _OUT_FLAG_QUOTED = re.compile(r'-o\s+"([^"]+)"')
 #: `-o name.exe`, unquoted.
@@ -139,7 +141,7 @@ def resolve_artifact(expected, src_dir=None, started_at=None):
     return resolved
 
 
-_ARTIFACT_SCAN_CACHE = {}
+_ARTIFACT_SCAN_CACHE = LockedDict()
 
 
 def _scan_artifact(folder, expected, src_dir, started_at):

@@ -75,24 +75,8 @@ def _startupinfo():
 
 def _kill_probe_tree(proc):
 	"""Kill a probe and everything it spawned, without blocking for long."""
-	import subprocess
-	try:
-		if sublime.platform() == 'windows':
-			subprocess.Popen(
-				['taskkill', '/F', '/T', '/PID', str(proc.pid)],
-				stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-				startupinfo=_startupinfo()).wait(timeout=5)
-			return
-		import os as _os
-		import signal as _signal
-		_os.killpg(_os.getpgid(proc.pid), _signal.SIGKILL)
-		return
-	except Exception:
-		pass
-	try:
-		proc.kill()
-	except Exception:
-		pass
+	from .core import cph_proc
+	cph_proc.kill_tree(proc)
 
 
 def _run_capture(args, cwd=None, timeout=90):
@@ -108,8 +92,9 @@ def _run_capture(args, cwd=None, timeout=90):
 	import subprocess
 	# Own process group/session so a probe timeout can take the shell AND the
 	# compiler it started down; proc.kill() alone left the compiler running.
+	import os as _os
 	kwargs = {}
-	if sublime.platform() == 'windows':
+	if _os.name == 'nt':
 		kwargs['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
 	else:
 		kwargs['start_new_session'] = True

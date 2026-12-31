@@ -634,6 +634,18 @@ STRINGS = {
         'zh': '保存后自动运行失败：{reason}',
         'en': 'auto-run on save failed: {reason}',
     },
+    'tests_load_error_short': {
+        'zh': '样例读取失败',
+        'en': 'Sample load failed',
+    },
+    'watchdog_no_clock': {
+        'zh': '检测到运行中的进程缺少计时起点，看门狗已按超时处理并终止它',
+        'en': 'a running process had no clock start; the watchdog is timing it out and stopping it',
+    },
+    'template_not_utf8': {
+        'zh': '模板文件不是有效的 UTF-8，已跳过并避免插入乱码：{path}',
+        'en': 'template is not valid UTF-8; skipped instead of inserting mojibake: {path}',
+    },
     'process_kill_failed': {
         'zh': '超时后没能杀掉这个进程，它还在跑：面板会一直等下去，'
               '可以按 Ctrl+Alt+X（或在测试编辑视图里）手动终止',

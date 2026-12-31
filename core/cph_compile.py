@@ -2,51 +2,11 @@
 
 Moved verbatim out of test_manager.py (docs/REFACTOR_SPEC.md sec 5.1)."""
 
-import sublime, sublime_plugin
 import os
 import re
-from sublime import Region, Phantom, PhantomSet
 from os import path
-from time import monotonic, sleep, time
-import threading
 
-from ..Modules.ProcessManager import ProcessManager
-from .cph_settings import package_name, get_settings, get_tests_paths, load_all_tests, save_tests, save_tests_async, is_run_supported_ext, get_problem_limits, notify_io_error, get_problem_io, record_runtime, last_io_error
-from .cph_target import visible as context_menu_visible
-from .cph_jump import (diagnostics as parse_diagnostics,
-							esc, links_html, one_link, set_targets,
-							jump_to_location,
-							handle_event as handle_jump_event)
-from .cph_build_mode import label as build_mode_label
-from .cph_views import (tag_run_view, tag_detail_view,
-							 detail_view_matches,
-							 views_owned_by, close_views)
-from .cph_std_ladder import reset as std_ladder_reset
-from .cph_calibrate import label as calibrate_label
-from .cph_parallel import run_batch as run_parallel_batch
-from .cph_checker import (config as checker_config,
-							   executable as checker_executable,
-							   judge as checker_judge)
-from .cph_stats import record_run as stats_record_run
-from .cph_stats import take_save_error as stats_take_save_error
-from .cph_subtasks import (parse as subtask_parse,
-								evaluate as subtask_evaluate,
-								html as subtask_html)
-from .cph_interactive import (config as interactor_config,
-								   executable as interactor_executable,
-								   run_case as interactive_run_case)
-from .cph_resources import read_resource
-from .cph_text import truncate_utf8, utf8_len
-from ..Highlight.test_interface import (get_test_styles, is_classic,
-                                     panel_theme)
-from .cph_verdict import (get_verdict, get_verdict_for_answers,
-							   get_verdict_by_name, build_line_diff,
-							   apply_output_limit,
-							   outputs_equal, find_crash_location,
-							   looks_like_crash)
-from .cph_judge import judge as judge_run
-from .cph_gdb_trace import names_source as _names_source_impl
-from .cph_i18n import t, t_message
+from .cph_settings import get_settings
 from .cph_locks import LockedDict
 
 

@@ -10,10 +10,17 @@ writer cannot raise "dictionary changed size during iteration".
 """
 
 import threading
+from contextlib import contextmanager
 
 
 class LockedDict(dict):
     """dict with a re-entrant lock around every operation."""
+
+    @contextmanager
+    def transaction(self):
+        """Hold the lock across a compound read-modify-write sequence."""
+        with self._lock:
+            yield self
 
     def __init__(self, *args, **kwargs):
         dict.__init__(self, *args, **kwargs)
@@ -83,9 +90,18 @@ class LockedDict(dict):
         with self._lock:
             return dict(self)
 
+    def __repr__(self):
+        with self._lock:
+            return repr(dict(self))
+
 
 class LockedSet(set):
     """set with a re-entrant lock around every operation."""
+
+    @contextmanager
+    def transaction(self):
+        with self._lock:
+            yield self
 
     def __init__(self, iterable=()):
         set.__init__(self, iterable)
