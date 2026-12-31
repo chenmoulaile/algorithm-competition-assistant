@@ -107,3 +107,8 @@ html.light a.config-run:hover, html.light a.config-action:hover, html.light a.co
 
 /*@block*/
 .testcase-note { border-top: 1px solid color(var(--foreground) alpha(0.18)); }
+
+/*@block*/
+/* Problem limits bar at the top of the run panel (TL / ML, once per panel). */
+.limits-bar { padding: 4px 8px; margin-right: 8px; border-radius: 3px; color: color(var(--foreground) alpha(0.75)); background-color: color(var(--foreground) alpha(0.08)); }
+html.light .limits-bar { background-color: color(var(--foreground) alpha(0.07)); }

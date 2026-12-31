@@ -19,6 +19,9 @@ Interface
     prefers it.
   The three themes have the same features and differ only in appearance. Run
   the problem again to see the change.
+* The problem limits are shown once at the top of the panel (`TL 2000ms · ML
+  256MB`) instead of on every card, so cards are narrower and fit on one
+  line more easily. The classic theme keeps its original template.
 * A diff is visible again. The coloring used the `region.greenish` and
   `region.redish` scopes, and a color scheme that defines neither showed no
   difference at all. The `markup.inserted` and `markup.deleted` scopes, which
@@ -38,7 +41,10 @@ Judging
   their own; only a measured overrun counts.
 * Interactive problems: a Windows crash exit code is a runtime error, the
   solution's output respects `max_output_bytes`, and an exceeded memory limit
-  is MLE before the answer is compared.
+  is MLE before the answer is compared. The measured time runs from the
+  solution's start to its exit (a slow interactor is not charged to it), the
+  interactor's `quitf` message reaches the result, and truncated output keeps
+  draining so it is judged OLE instead of TLE.
 * Stress testing samples the peak memory and reports an exceeded limit
   instead of quietly accepting the output.
 * Re-judging after you edit the expected answer keeps the stored exit code,
@@ -54,12 +60,27 @@ Processes and files
   so a reused PID is never killed by mistake.
 * Test data, statistics and settings load with a UTF-8 BOM, a non-UTF-8 file
   gets a readable message, and the statistics file is replaced atomically.
+  Test/flags/stress sidecar files are written atomically as UTF-8 without a
+  BOM; a corrupt JSON file is backed up before the error is reported, and the
+  panel shows a load error instead of running the program on an empty input.
+* On Linux and macOS every kill path goes through one implementation that
+  only signals the child's own process group (never the editor's), escalates
+  from SIGTERM to SIGKILL within a bounded grace period, cleans up leftover
+  grandchildren of the session, and reads the exact peak RSS with `wait4`.
 
 Performance and settings
 ------------------------
 
+* The `build_mode` setting gained `"auto"` and defaults to it: normal runs
+  stay in Release (`-O2`, true timing and speed). After a run with a
+  Runtime Error, the next run of that file switches to Debug automatically
+  (UBSan traps and assertions) and switches back to Release once a run has
+  no RE. A manual `Ctrl+Alt+G` pick is never overwritten.
 * New setting `"pch_enabled"` (off by default): with it on, `<bits/stdc++.h>`
-  is precompiled once and a single compile takes about half the time.
+  is precompiled once and a single compile takes about half the time. This
+  works with GCC's `.gch` and Clang's `.pch` (`-include-pch`), and on
+  toolchains without `<bits/stdc++.h>` (macOS libc++) a portable set of
+  standard headers is precompiled instead.
 * Panel refresh: the escaped HTML and the rendered cards are cached by
   content hash. Refreshing 100 test points went from 14.7ms to 2.8ms, one
   card from 3.6ms to 1.4ms.
@@ -77,4 +98,4 @@ Inside
   render, compile, answers, judge, locks, proc, views), and every function is
   now under 150 lines.
 
-Regression tests: 1310 checks, 0 failures.
+Regression tests: 1388 checks (1390 on POSIX), 0 failures.

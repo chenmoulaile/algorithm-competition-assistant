@@ -375,8 +375,9 @@ class Test(object):
 			mem_raw = (_label_prefixed(self.get_nice_memory(), 'memory')
 					   if memory_display != 'none' else '')
 			if use_aligned:
-				cells = metric_cell_fields(
-					rt_raw, mem_raw, _limit_reference(tl, 'ms'), _limit_reference(ml, 'MB'))
+				# The problem limits live in the panel's top bar now; cards
+				# only carry the measured values (frees two padded columns).
+				cells = metric_cell_fields(rt_raw, mem_raw)
 				rt_out, mem_out = cells['runtime'], cells['memory']
 				tref_out, mref_out = cells['time_ref'], cells['memory_ref']
 				id_pad = identity_pad_html(verdict_short, t_label, i + 1)

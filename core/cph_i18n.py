@@ -618,6 +618,14 @@ STRINGS = {
         'zh': 'release（-O2）：计时与评测机可比',
         'en': 'release (-O2) - timings match the judge',
     },
+    'build_mode_auto_debug': {
+        'zh': '检测到 RE，下次运行自动切到 Debug（-g / 断言 / 未定义行为检测）定位崩溃行',
+        'en': 'RE detected: the next run switches to Debug (-g / assertions / UB checks) to locate it',
+    },
+    'build_mode_auto_release': {
+        'zh': '本次运行没有 RE，已自动切回 Release（-O2 计时）',
+        'en': 'no RE in this run: switched back to Release (-O2 timing)',
+    },
     'opt_build_mode': {
         'zh': '切换 Debug / Release 编译模式（当前：{mode}）',
         'en': 'Debug/Release build mode (now: {mode})',

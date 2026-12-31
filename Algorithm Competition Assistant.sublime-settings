@@ -205,6 +205,10 @@
 	// ================= 编译模式（Debug / Release） =================
 	// 新打开的文件用哪种编译模式；随时可用 Ctrl+Alt+G 切换（按文件记忆，
 	// 不会写进这个设置文件）。
+	//   auto（默认）：平时用 release（-O2，速度最快、计时准）；某个测试点跑出
+	//            RE 后，这个文件的下一次运行自动切到 debug 把越界/溢出/断言
+	//            查出来并给出崩溃行；那次运行没有 RE 就自动切回 release。
+	//            手动 Ctrl+Alt+G 选过的文件以手动选择为准，自动模式不再改它。
 	//   release：保证带 -O2，去掉 sanitizer 与断言参数 —— 计时用，速度与评测机可比
 	//   debug  ：去掉优化，加 -g -fsanitize=undefined -fsanitize-trap=undefined
 	//            -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS
@@ -233,7 +237,7 @@
 	//      只能靠 debug 模式）。编译成功但带警告时，编译条会显示为黄色
 	//      「编译警告」chip 并列出可点击的 文件:行:列 —— 警告不再只在编译失败
 	//      时顺带出现。
-	"build_mode": "release",
+	"build_mode": "auto",
 
 	// 编译前结束仍在运行的旧 exe。上一次 Run 的程序还在跑（死循环、等输入、
 	// 或插件重载前留下的孤儿）时，它占着 .exe，Windows 上链接器会报

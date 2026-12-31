@@ -384,17 +384,32 @@ PCH 可选开关 → 面板增量重建 + HTML 缓存 → 判定一次分词 →
    `inline-block` 按 min-content 宽度收缩，会把 `test 3` 从空格处折行并把动作芯片挤出可视区。因此
    modern/rail 芯片保持普通内联流（圆角底色 `border-radius` + 内边距仍生效），身份用
    `{test_label}&nbsp;{test_id}` 防拆词，动作 `<a>` 之间留普通空格作为换行点。真机验证截图见
-   `ScreenShots/modern-light.png`、`modern-dark.png`、`modern-grayscale.png`（已入库，
-   `.gitattributes` 标 `export-ignore` 不进发布包），亮/暗/灰度下 `✓`/`✗` 等非颜色符号均可区分。
+   `ScreenShots/modern-light.png`、`modern-dark.png`、`modern-grayscale.png`、`modern-100.png`
+   （已入库，`.gitattributes` 标 `export-ignore` 不进发布包），亮/暗/灰度下 `✓`/`✗` 等非颜色
+   符号均可区分；`modern-100.png` 是真实 Sublime 中 100 个测试点的面板（100/100 passed），
+   数值列纵向对齐且每张卡片在同一行内显示身份 / 指标 / `edit run detail`。
+   （后续更新：题目的 `TL / ML` 已挪到面板最上方一条 `TL 2000ms · ML 256MB` 限制栏，
+   卡片只保留实测用时 / 内存，进一步省掉两组定宽参照列；四张截图已按新布局重拍。
+   构建模式新增 `build_mode = "auto"` 默认值：正常 Release，跑出 RE 后下次运行自动
+   Debug 定位，无 RE 自动回 Release，手动 `Ctrl+Alt+G` 选择优先。）
 5. **`ole_size` 触发条件**：生产路径的 OLE 由输出截断触发（`output_capped`），不另设独立字节阈值
    绕过截断口径。
+6. **补白列宽与自适应估算**：真机 100 点面板（逻辑窗口约 1280 DIP、半宽面板、em≈8.25 DIP）
+   验证后，定宽列收为身份 16 格、耗时值 6、耗时参照 7、内存值 8、内存参照 7；
+   `cph_panel._panel_chip_rows()` 在 modern/rail 下按每一段 `(文本, 边距 px)` 返回渲染时的真实
+   补白（芯片 24/20px、指标 span 各 2px），`_widest_row_px` 按段累加边距而不是一律按芯片计，
+   保证自适应宽度不小于实际行宽。
 
 ### A.4 当前验证口径
 
-- 本地（Windows，Python 3.13 跑测试）：`tests/run_tests.py` 1379 项 0 失败（POSIX 多 2 项进程组检查
-  为 1381 项）；`tests/test_p0.py` 与 `tests/test_judge_consistency.py` 亦可独立运行；
+- 本地（Windows，Python 3.13 跑测试）：`tests/run_tests.py` 1388 项 0 失败（POSIX 多 2 项进程组检查
+  为 1390 项）；`tests/test_p0.py` 与 `tests/test_judge_consistency.py` 亦可独立运行；
   `tests/check_perf.py`、`tests/check_py38.py`、`tests/check_messages.py`、
   `tests/check_import_dir.py`、`python -m compileall -q .` 全部通过。
 - 远端权威判据：以 push 后 GitHub Actions `tests` 工作流 5 个矩阵 job
   （ubuntu-24.04 Python 3.9 / 3.12 / 3.14、windows-latest 3.12、macos-latest 3.12）全部
-  `success` 为准，不以本机结果替代 CI 结论。
+  `success` 为准，不以本机结果替代 CI 结论。截至 `abc0330` 的运行
+  https://github.com/chenmoulaile/algorithm-competition-assistant/actions/runs/52970679205
+  5/5 job 全部 success；此前两轮失败分别为 `52967544373`（POSIX 下 `isinstance(proc,
+  subprocess.Popen)` 遇到测试替换的计数函数）与 `52968243355`（SIGTERM 忽略测试缺就绪握手，
+  另有 macOS runner 排队 15 分钟未分配被标 cancelled）。

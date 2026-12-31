@@ -62,7 +62,7 @@ Checked against the Package Control review guidelines, and enforced by tests whe
 - [x] `tests/`, `.github/` and development documents are excluded from the package.
 - [x] README and LICENSE ship with the package.
 
-Current test status: `python tests/run_tests.py` reports 1379 checks on Windows (1381 on
+Current test status: `python tests/run_tests.py` reports 1388 checks on Windows (1390 on
 POSIX, which adds two process-group checks), 0 failures. The suite uses a fake `sublime`
 module; CI (`.github/workflows/tests.yml`) runs it on ubuntu-24.04 (Python 3.9, 3.12, 3.14),
 windows-latest (3.12) and macos-latest (3.12), plus `check_py38.py`, `check_messages.py`,

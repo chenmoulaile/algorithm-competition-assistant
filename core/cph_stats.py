@@ -1,9 +1,9 @@
 """Algorithm Competition Assistant - 本地练习统计存储
 
 纯标准库（os / sys / json / time / tempfile），不 import 任何其它插件模块，
-可以被根级插件、core 子包或独立脚本安全加载。宿主是 Python 3.3，所以这里
-只用 % 格式化、time.strftime / time.mktime(time.strptime(...)) 做日期运算，
-不用 f-string、海象运算符、os.scandir、datetime.fromisoformat 等新特性。
+可以被根级插件、core 子包或独立脚本安全加载。插件宿主是 Python 3.8 / 3.14
+（`.python-version` 固定），这里只用 % 格式化、time.strftime /
+time.mktime(time.strptime(...)) 做日期运算，不依赖 3.9+ 的新特性。
 
 存储位置（见 stats_path）：
   1. 环境变量 CPH_STATS_PATH 覆盖（测试 / 自定义用，文档化入口）；

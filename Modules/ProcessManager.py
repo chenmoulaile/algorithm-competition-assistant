@@ -976,11 +976,11 @@ class ProcessManager(object):
 		else:
 			stderr_target = subprocess.STDOUT
 
-		# Binary pipes + explicit UTF-8 codec below. Sublime's plugin host is
-		# Python 3.3, where Popen has no encoding/errors/text arguments (those
-		# arrived in 3.6/3.7), and the default text mode uses the locale
-		# encoding (cp936 on Chinese Windows), which corrupted non-ASCII test
-		# data and program output.
+		# Binary pipes + explicit UTF-8 codec below: the default text mode
+		# uses the locale encoding (cp936 on Chinese Windows), which corrupted
+		# non-ASCII test data and program output. Keeping the pipes binary and
+		# decoding incrementally ourselves behaves the same on the Python
+		# 3.8 / 3.14 plugin hosts.
 		self._out_decoder = codecs.getincrementaldecoder('utf-8')('replace')
 		self._pending_cr = False
 		self._read_buffer = b''

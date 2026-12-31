@@ -91,7 +91,8 @@ Windows 用户也可以直接从资源管理器复制文件夹路径粘贴。路
 ## 上手
 
 1. 打开 C++ 源码文件。默认配置只覆盖 C++，编译器要在 `PATH` 上。
-2. `Ctrl+Alt+B` 运行。右侧面板每个测试点一张卡片，卡片上是 verdict、用时、内存。
+2. `Ctrl+Alt+B` 运行。右侧面板每个测试点一张卡片，卡片上是 verdict、用时、内存；
+   题目的时限 / 内存限制只在面板最上方显示一次（`TL 2000ms · ML 256MB`），卡片里不重复。
 3. 点 `详情` 看完整内容。点 `编辑` 打开输入和标准答案两个标签页，在答案页保存后会
    自动重判。
 4. 命令面板搜 `Algorithm` 能看到全部命令，`View → Algorithm Competition Assistant`
@@ -151,7 +152,13 @@ Windows 用户也可以直接从资源管理器复制文件夹路径粘贴。路
 C++ 的裸段错误本身不带行号。这种情况插件会用 gdb 回放崩溃现场，从调用栈里找属于你自己
 的那一帧。默认的 Release 构建现在也带 `-g` 调试符号（只在二进制里加符号表，**不影响
 运行速度**），所以裸段错误在默认模式就能定位到行。只有想让有符号溢出、数组越界这类
-原本不崩的未定义行为也变成 RE 时，才需要 `Ctrl+Alt+G` 切到 Debug。
+原本不崩的未定义行为也变成 RE 时，用 `Ctrl+Alt+G` 切到 Debug。
+
+默认的 `build_mode` 是 `"auto"`：平时用 Release（`-O2`，速度最快、计时与评测机
+可比）；某个文件某次运行跑出 RE 后，该文件的下一次运行自动切到 Debug 把越界 / 有符号
+溢出 / 断言失败查出来并给出崩溃行，那次运行如果没有 RE 就自动切回 Release。手动用
+`Ctrl+Alt+G` 选过模式的文件以手动选择为准，自动模式不会改它；也可以把设置写成
+`"release"` 或 `"debug"` 固定住。
 
 Debug 模式加的是
 `-g -fsanitize=undefined -fsanitize-trap=undefined -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS`。
@@ -520,8 +527,9 @@ TLE 原因）可以仍然用中文：设 `"message_language": "zh"`（默认 `"a
   `disable_plugin_host_3.3` 设置在 3.3 与 3.14 之间摇摆：build 4050–4204 用 Python 3.8，
   build 4205+ 用 Python 3.14（该版本起二进制里已移除 3.8，`3.8` 是官方保留的等价写法）。
   `tests/check_py38.py` 把代码限制在这个区间内，并拦截 3.9–3.14 已删除的模块与 API。
-- 回归测试：`python tests/run_tests.py`，当前 1228 项，0 失败。测试用假的 `sublime`
-  模块，不需要装 Sublime。
+- 回归测试：`python tests/run_tests.py`，Windows 当前 1388 项（POSIX 多 2 项进程组检查，
+  共 1390 项），0 失败。测试用假的 `sublime` 模块，不需要装 Sublime；性能回归门禁在
+  `tests/check_perf.py`。
 - CI 跑 Linux（3.9 / 3.12 / 3.14）、Windows、macOS。
 - 版本号在 `plugin_init.py`。发版要往 `messages.json` 加对应键、放
   `messages/<版本>.txt`，并在 `RELEASE_NOTES_CN.md` 里加 `# vX.Y.Z` 小节；

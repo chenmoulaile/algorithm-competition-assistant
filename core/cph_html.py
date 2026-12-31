@@ -3,9 +3,9 @@
 把题目页面（Codeforces / 洛谷 / AtCoder / 多数评测站）的 HTML 转成能在
 Sublime 里阅读的 Markdown，并尽量抽出样例输入输出。
 
-只依赖标准库的 ``re``：不 import 任何插件模块，也不联网。宿主是 Python 3.3，
-所以这里不用 f-string / 海象运算符，只用 ``%`` 格式化，并且自己实现 HTML
-实体解码（``html.unescape`` 要 3.4+，3.3 上没有）。
+只依赖标准库的 ``re``：不 import 任何插件模块，也不联网。插件宿主是
+Python 3.8 / 3.14（`.python-version` 固定），这里只用 ``%`` 格式化，不依赖
+3.9+ 的 API。
 """
 
 import re

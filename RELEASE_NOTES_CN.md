@@ -3,7 +3,7 @@
 按版本从新到旧。每条记的是用户能看到的变化，以及影响使用的修复。装了什么、怎么配，
 见 [README_CN.md](README_CN.md)。
 
-当前版本：v6.0.0。回归测试 1379 项（Windows；POSIX 含进程组专项共 1381 项）。
+当前版本：v6.0.0。回归测试 1388 项（Windows；POSIX 含进程组专项共 1390 项）。
 
 ---
 
@@ -24,6 +24,14 @@
   用户的配色方案里没有定义它们时，差异就完全不显示。现在额外用所有配色方案都有的
   `markup.inserted` / `markup.deleted` 兜底。
 - RE 的"跳到崩溃行"芯片恢复可用（按原始判定名判断，不再被重写过的短判定名挡住）。
+- 题目的时限 / 内存限制挪到面板最上方的一条 `TL 2000ms · ML 256MB` 里（`modern` / `rail`），
+  卡片上只留实测用时和内存；每张卡片省掉两组定宽参照列，面板更窄、单行更容易放下。
+  `classic` 模板保持原样。
+- 真机排版修复：卡片不再把 `test 1` 从空格处折成两行，`edit` / `run` / `detail` 动作芯片
+  不再被挤出可视区（minihtml 的内联块会按最小内容宽度收缩，芯片改为普通内联流）；数值与
+  上限参照（如 `105ms/2000ms`、`12 MB/256MB`）按固定宽度补白，多张卡片纵向对齐；
+  亮 / 暗 / 灰度下 20 种判定都有互不重复的非颜色符号。宽度估算把定宽补白计入，整张卡片
+  （身份 + 两个指标 + 三个动作）在半宽面板内保持一行；WA 的 `L1: 11 ≠ 12` 提示不再拆行。
 
 【判定】
 
@@ -34,7 +42,8 @@
   10 秒的宽限，阻塞在 cin 的程序一定会被结束并判 TLE。
 - 返回 137 / 124 / 142 不再无条件判 MLE / TLE：只有实测内存 / 耗时超限才算，否则按 RE。
 - 交互题：Windows 崩溃退出码统一判 RE；选手输出受 max_output_bytes 限制；内存超限在
-  比较前判定为 MLE。
+  比较前判定为 MLE。耗时从选手进程启动算到其退出，不把慢交互器和收尾等待算给选手；
+  交互器 `quitf` 的说明会带回结果；输出被截断时继续抽干管道，正确判 OLE 而不是 TLE。
 - 对拍：加入内存采样（OS 峰值）；内存超限会在对拍结果中明确指出；输出截断仍会停止并说明。
 - 修改正确答案后重判会沿用该测试点保存的 rtcode / runtime / memory / capped，
   不再一律当作 AC 重判。
@@ -45,13 +54,26 @@
   （此前约 5 秒后判成 TLE）；宿主错误模式在启动前后保存并恢复。
 - 所有结束进程的路径先检查进程是否已退出（poll），避免 PID 复用时误杀。
 - 测试数据 / 统计 / 设置读取支持 UTF-8 BOM；非 UTF-8 给出可读提示；统计写盘改用同目录
-  唯一临时文件原子替换，坏文件保留备份。
+  唯一临时文件原子替换，坏文件保留备份。测试数据、历史、IO、时限与对拍 sidecar 文件
+  统一原子写入（UTF-8 无 BOM）；损坏的 JSON 先备份原字节再报错；面板显示加载失败并
+  停止，不会拿空输入去运行程序。
+- POSIX（Linux / macOS）：所有结束进程的入口统一走同一实现，只向子进程自己的进程组
+  发信号，绝不触碰插件宿主进程组；先 SIGTERM、在宽限内未退出再升级 SIGKILL，并清理同
+  会话残留的孙进程；峰值内存用 `wait4` 精确读取（Linux KiB / macOS 字节）。
 - 崩溃文本扫描保持固定窗口（头部 + 尾部），成本不随输出大小增长。
 
 【性能与设置】
 
+- 编译模式 `build_mode` 新增 `"auto"` 并设为默认：平时用 Release（`-O2`，速度最快、
+  计时与评测机可比）；某个文件某次运行跑出 RE 后，该文件的下一次运行自动切到 Debug
+  （UBSan trap + 断言）把越界 / 溢出 / 断言失败查出来并给出崩溃行，这次运行没有 RE 就
+  自动切回 Release。手动 `Ctrl+Alt+G` 选过模式的文件以手动为准；设置写 `"release"` /
+  `"debug"` 可固定模式。
 - 新增可选设置 `"pch_enabled"`（默认 false）：开启后预编译 `<bits/stdc++.h>`，
   实测单次编译 1.76s → 0.79s（约 2.2×，本机数据）；首次会多花几秒生成 PCH。
+  支持 GCC 的 `.gch` 与 Clang 的 `.pch`（`-include-pch` 显式加载）；编译器不带
+  `<bits/stdc++.h>` 时（例如 macOS 上 Apple Clang 配 libc++）自动改用一组可移植的
+  标准 C++ 头文件，速度收益相同。
 - 产物路径 / 编译指纹按 (mtime,size) 缓存；多答案判定只分词一次。
 - 面板：100 点全量刷新加入 (test, 内容哈希) 转义缓存 + 卡片渲染缓存，实测 14.7ms → 2.8ms；
   单卡增量刷新 3.6ms → 1.4ms。
@@ -70,14 +92,14 @@
   （运行生命周期/并行/benchmark/on_stop/会话恢复）、core/cph_actions.py（编辑动作）、
   core/cph_detail.py（详情页）、core/cph_model.py（Test / Tester）、
   core/cph_render.py、core/cph_compile.py、core/cph_answers.py、
-  core/cph_view_tester.py。纯代码移动，现有 1310 项回归全部通过。
+  core/cph_view_tester.py。纯代码移动，现有回归全部通过（当前 1388 项）。
 - 阶段 4 收尾：所有函数拆分到 150 行以内（make_opd、_run_one、run_case、_run_stress_loop、
   summary_data、build_handler 等提取为辅助函数）；跨线程共享的字典 / 集合改用
   core/cph_locks.py 的 LockedDict / LockedSet；视图生命周期统一到 core/cph_views.py 的
   VIEW_KINDS 注册表（run/detail/edit/stress/term，兼容旧版名称后缀）；
   hidden_startupinfo 统一为 core/cph_proc.py 一份实现，视图标记/常量不再重复。
 
-回归测试：1310 项，0 失败；`tests/check_perf.py` 全部性能断言通过。
+回归测试：1388 项（POSIX 含进程组专项共 1390 项），0 失败；`tests/check_perf.py` 全部性能断言通过。
 
 ---
 

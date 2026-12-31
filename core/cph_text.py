@@ -7,8 +7,8 @@ one character is up to three bytes, so an 8 MB "byte" cap could hold 24 MB
 of text and freeze the view.
 
 Both helpers are deliberately tiny and dependency-free: the plugin host is
-Python 3.3, and this module is imported from both root-level plugins and
-`Modules/`.
+Python 3.8 / 3.14 (pinned by `.python-version`), and this module is imported
+from both root-level plugins and `Modules/`.
 """
 
 

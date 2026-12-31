@@ -187,7 +187,10 @@ def _first_diff_hint(test):
 			continue
 		got = _ellipsize(al if al is not None else '(none)', 24)
 		want = _ellipsize(el if el is not None else '(none)', 24)
-		return 'L%d: %s \u2260 %s' % (i + 1, got, want)
+		# Real NBSPs: the hint is one unbreakable token, so a narrow card
+		# wraps "L1: 11 \u2260 12" to the next line whole instead of leaving an
+		# orphaned "12" under a dangling "\u2260".
+		return 'L%d:\u00a0%s\u00a0\u2260\u00a0%s' % (i + 1, got, want)
 	return ''
 
 
@@ -304,14 +307,43 @@ def _limit_reference(limit, unit):
 	return '/%d%s' % (limit, unit)
 
 
-# Fixed metric cell widths in character cells (value right-aligned, dim
-# limit reference right-padded so the next column starts at the same x).
-# NBSP is real U+00A0, never the &nbsp; entity, so len() == rendered width.
-_RUNTIME_VAL_COL = 8
-_RUNTIME_REF_COL = 8
-_MEMORY_VAL_COL = 9
-_MEMORY_REF_COL = 8
-_IDENTITY_CELLS = 20
+def limits_summary(tl, ml):
+	"""'TL 2000ms · ML 256MB' for the run panel's top bar.
+
+	The problem's limits live once at the top of the panel instead of being
+	repeated as a dim "/2000ms /256MB" reference on every card: that saves
+	two padded columns per card while the numbers stay visible while
+	scrolling. Real NBSPs keep the whole chip one unbreakable token.
+	"""
+	parts = []
+	try:
+		if tl and int(tl) > 0:
+			parts.append('TL\u00a0%dms' % int(tl))
+	except (TypeError, ValueError):
+		pass
+	try:
+		if ml and int(ml) > 0:
+			parts.append('ML\u00a0%dMB' % int(ml))
+	except (TypeError, ValueError):
+		pass
+	return '\u00a0·\u00a0'.join(parts)
+
+
+# Fixed metric cell widths in character cells. Values are padded so the
+# columns line up vertically across cards; the dim reference columns are
+# only used by the detail header (the run panel shows the limits once in
+# its top bar). NBSP is real U+00A0, never the &nbsp; entity, so
+# len() == rendered width.
+#   runtime value  "4999ms" (get_nice_runtime switches to "5s" at 5000)
+#   runtime ref    "/2000ms"
+#   memory value   "1023 MB" / "10.00 GB"
+#   memory ref     "/1024MB"
+#   identity       "▤▤ OLE test 100" = 15 cells + at least one pad cell
+_RUNTIME_VAL_COL = 6
+_RUNTIME_REF_COL = 7
+_MEMORY_VAL_COL = 8
+_MEMORY_REF_COL = 7
+_IDENTITY_CELLS = 16
 
 
 def _pad_cell_plain(text, width, right=False):
@@ -320,13 +352,20 @@ def _pad_cell_plain(text, width, right=False):
     return (text + u'\u00a0' * pad) if right else (u'\u00a0' * pad + text)
 
 
-def metric_cell_fields(runtime_value, memory_value, time_ref, memory_ref):
-    """Escaped HTML strings for fixed-width metric value + dim reference cells."""
+def metric_cell_fields(runtime_value, memory_value, time_ref='', memory_ref=''):
+    """Escaped HTML strings for fixed-width metric cells.
+
+    A missing reference renders as an empty string (no NBSP padding), so the
+    run cards can omit the per-card limit reference entirely while the detail
+    header still shows ``value/limit``.
+    """
     return {
         'runtime': esc(_pad_cell_plain(runtime_value, _RUNTIME_VAL_COL)),
-        'time_ref': esc(_pad_cell_plain(time_ref, _RUNTIME_REF_COL, right=True)),
+        'time_ref': (esc(_pad_cell_plain(time_ref, _RUNTIME_REF_COL, right=True))
+                     if time_ref else ''),
         'memory': esc(_pad_cell_plain(memory_value, _MEMORY_VAL_COL)),
-        'memory_ref': esc(_pad_cell_plain(memory_ref, _MEMORY_REF_COL, right=True)),
+        'memory_ref': (esc(_pad_cell_plain(memory_ref, _MEMORY_REF_COL, right=True))
+                       if memory_ref else ''),
     }
 
 
@@ -403,16 +442,28 @@ def _widest_row_px(view, rows, badge=False):
 	for segments in rows:
 		ascii_n = 0
 		wide_n = 0
+		chrome = 0.0
 		for seg in segments:
-			a, w = _count_text_units(seg)
+			if isinstance(seg, tuple):
+				# (text, horizontal chrome in px): the exact model used by
+				# cph_panel._aligned_card_row - chip text carries its CSS
+				# padding + margin, a plain metric span carries only its
+				# 1px left/right padding.
+				seg_text, seg_chrome = seg
+			else:
+				# Legacy plain string: one chip (padding 4px 8px + 4px margin).
+				seg_text, seg_chrome = seg, 20.0
+			a, w = _count_text_units(seg_text)
 			ascii_n += a
 			wide_n += w
+			chrome += seg_chrome
 		width = ascii_n * em + wide_n * wide_px
 		if badge:
 			# verdict badge (symbol + space + code) in the view's own font + 2px*2 padding
 			width += 4 * em + 4
-		# Chips have CSS padding 4px 8px (16px horizontal) + 4px margin-right.
-		width += max(1, len(segments)) * 20 + 8
+		if not segments:
+			chrome = 20.0
+		width += chrome + 8
 		widest = max(widest, width * 1.08)
 	return widest
 

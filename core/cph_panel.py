@@ -15,7 +15,8 @@ from .cph_jump import (
     set_targets,
     handle_event as handle_jump_event,
 )
-from .cph_build_mode import label as build_mode_label
+from .cph_build_mode import (label as build_mode_label,
+                             note_verdicts as build_mode_note_verdicts)
 from .cph_views import views_owned_by
 from .cph_calibrate import label as calibrate_label
 from .cph_stats import record_run as stats_record_run
@@ -30,7 +31,25 @@ from .cph_gdb_trace import names_source as _names_source_impl
 from .cph_i18n import t
 
 from .cph_render import (_label_prefixed, estimate_panel_width_px, _limits_for,
-                         _limit_reference)
+                         limits_summary, _pad_cell_plain)
+
+#: Top-of-panel problem limits bar (modern/rail). Classic keeps its
+#: byte-for-byte template, so it gets no bar and no per-card reference either.
+def limits_bar_html(view):
+	"""(html, plain_text) for the run panel's limits bar.
+
+	The HTML fragment goes into compile.html's {limits} placeholder; the plain
+	text feeds the panel width estimator (one unbreakable chip). Both are empty
+	when the theme is classic or no limit is known.
+	"""
+	if is_classic():
+		return '', ''
+	tl, ml = _limits_for(view)
+	text = limits_summary(tl, ml)
+	if not text:
+		return '', ''
+	return '<span class="limits-bar">%s</span> ' % text, text
+
 
 # ------------------------------------------------------ output pump plumbing
 #: Bytes taken from the program's stdout per read. The pump must ask for a
@@ -416,6 +435,15 @@ class CphPanelMixin(object):
 					verdicts.append(verdict['name'])
 			if verdicts:
 				stats_record_run(file_name, verdicts)
+				switched = build_mode_note_verdicts(file_name, verdicts)
+				if switched == 'debug':
+					sublime.status_message(
+						'[Algorithm Competition Assistant] '
+						+ t('build_mode_auto_debug'))
+				elif switched == 'release':
+					sublime.status_message(
+						'[Algorithm Competition Assistant] '
+						+ t('build_mode_auto_release'))
 			# The store is best-effort, but silence is not: a read-only User
 			# directory means the report quietly stays empty forever, and the
 			# only trace used to be a console print nobody reads.
@@ -612,6 +640,36 @@ class CphPanelMixin(object):
 	#: window layout. A panel that fits one short card is still ~20 em wide;
 	#: this only stops a degenerate measurement from collapsing the column.
 	_MIN_PANEL_FRAC = 0.08
+	def _aligned_card_row(self, runtime, memory):
+		"""Exact-width segments for one aligned (modern/rail) card row.
+
+		The renderer pads the identity chip to ``_IDENTITY_CELLS`` cells and
+		each metric value to its fixed column with real NBSPs; the estimator
+		must count those cells or the panel is sized narrower than the row it
+		has to hold and the trailing action chip wraps to a second line.
+		The per-card limit references are gone: the limits live once in the
+		panel's top bar (``limits_summary``).
+		Each segment is ``(text, chrome_px)``: chip text carries its CSS
+		padding (4px 8px) + margin, a metric span only its 1px side padding.
+		"""
+		from .cph_render import (_IDENTITY_CELLS, _RUNTIME_VAL_COL,
+								 _MEMORY_VAL_COL)
+		nb = u'\u00a0'
+		segs = [
+			# .test chip + the one space before the first metric span.
+			(nb * _IDENTITY_CELLS + ' ', 24.0),
+			(_pad_cell_plain(runtime, _RUNTIME_VAL_COL), 2.0),
+		]
+		if memory:
+			segs.append((_pad_cell_plain(memory, _MEMORY_VAL_COL), 2.0))
+		# edit/run/detail: padded 4px 8px, 4px right margin; the template has a
+		# plain space between edit and run and between run and detail.
+		segs.extend([
+			(' ' + t('edit') + ' ', 20.0),
+			(t('run') + ' ', 20.0),
+			(t('detail'), 20.0),
+		])
+		return tuple(segs)
 	def _panel_chip_rows(self):
 		"""Every chip row the run panel has to lay out on ONE line.
 
@@ -624,34 +682,42 @@ class CphPanelMixin(object):
 		"""
 		rows = []
 		chip = getattr(self, '_compile_chip_text', '') or ''
-		if chip:
-			rows.append((' ' + chip + ' ',))
+		limits_text = getattr(self, '_limits_chip_text', '') or ''
+		if chip or limits_text:
+			row = []
+			if limits_text:
+				row.append(' ' + limits_text + ' ')
+			if chip:
+				row.append(' ' + chip + ' ')
+			rows.append(tuple(row))
 		# The full card row is measured even while a test is running (when the
 		# card is temporarily the much narrower 'test N / stop' row): the
 		# steady state is the one that must fit, or the panel would jump every
 		# time a run starts and ends.
 		tester = getattr(self, 'tester', None)
-		tl, ml = _limits_for(self.view)
-		t_ref = _limit_reference(tl, 'ms')
-		m_ref = _limit_reference(ml, 'MB')
 		aligned = (not is_classic()) and get_settings().get('panel_style', 'full') != 'classic'
 		if tester is not None and getattr(tester, 'tests', None):
 			for i, card in enumerate(tester.tests):
-				segs = [' ' + t('test_label') + ' ' + str(i + 1) + ' ',
-						' ' + t('edit') + ' ',
-						' ' + t('run') + ' ',
-						' ' + t('detail') + ' ']
 				runtime = card.get_nice_runtime().replace('&nbsp;', ' ').strip()
 				if runtime == '-':
 					runtime = '0ms'
-				segs.append(' ' + _label_prefixed(runtime, 'time') + ' ')
-				if aligned and t_ref:
-					segs.append(' ' + t_ref + ' ')
-				if card.memory not in ('-', None):
-					memory = card.get_nice_memory().replace('&nbsp;', ' ')
+				has_memory = card.memory not in ('-', None)
+				memory = ''
+				if has_memory:
+					memory = card.get_nice_memory().replace('&nbsp;', ' ').strip()
+				if aligned:
+					memory_label = (_label_prefixed(memory, 'memory')
+									if has_memory else '')
+					rows.append(self._aligned_card_row(
+						_label_prefixed(runtime, 'time'), memory_label))
+					continue
+				segs = [' ' + t('test_label') + ' ' + str(i + 1) + ' ',
+						' ' + t('edit') + ' ',
+						' ' + t('run') + ' ',
+						' ' + t('detail') + ' ',
+						' ' + _label_prefixed(runtime, 'time') + ' ']
+				if has_memory:
 					segs.append(' ' + _label_prefixed(memory, 'memory') + ' ')
-					if aligned and m_ref:
-						segs.append(' ' + m_ref + ' ')
 				rows.append(tuple(segs))
 		# Always present when the panel is not mid-run, and the only row an
 		# empty panel has: without it a fresh -run view measured 0 and the
@@ -818,12 +884,17 @@ class CphPanelMixin(object):
 		chip_fg = {'error': 'var(--redish)',
 				   'warning': 'var(--yellowish)'}.get(
 				   type, 'color(var(--foreground) alpha(0.62))')
+		# The problem's limits sit once at the top of the panel instead of
+		# repeating as "/2000ms /256MB" on every card.
+		limits_html, limits_text = limits_bar_html(view)
+		self._limits_chip_text = limits_text
 		content = read_resource('Highlight/compile.html').format(
 			cmd=cmd_escaped,
 			state=state,
 			chip_fg=chip_fg,
 			compilation_error_label='',
 			diagnostics=diag_html,
+			limits=limits_html,
 		)
 		content = styles + content
 

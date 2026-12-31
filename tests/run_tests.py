@@ -7,7 +7,7 @@ Runs with plain CPython - no Sublime Text, no third party packages:
 A fake `sublime` module is injected so the plugin modules can be imported.
 The cases below cover the bugs that actually shipped and had to be hot-fixed:
 the multi-sample chain crash, the memory-limit verdict never firing, the
-Python 3.3 subprocess arguments and the float comparison.
+Python 3.3-era subprocess arguments and the float comparison.
 
 Exit code 0 = all good, 1 = failures (used by .github/workflows/tests.yml).
 """
@@ -2403,19 +2403,26 @@ def main():
 
             _id_widths = []
             _metric_shapes = []
+            _art_render = importlib.import_module(pkg + '.core.cph_render')
             for p in _probes:
                 _ids = [txt for kind, _, txt in p.items if kind == 'identity']
                 _mets = [txt for kind, _, txt in p.items if kind == 'metric']
                 _a, _w = tm._count_text_units(_ids[0] if _ids else '')
                 _id_widths.append(_a + 2 * _w)
                 _metric_shapes.append(tuple(len(x) for x in _mets) if len(_mets) == 4 else tuple())
-            check('%s identity and 4 metric columns are fixed-width aligned across verdicts' % _theme,
-                  len(set(_id_widths)) == 1 and len(set(_metric_shapes)) == 1
-                  and bool(_metric_shapes[0]) and all(n > 0 for n in _metric_shapes[0]),
+            check('%s identity is fixed-width; value cells align with empty ref cells' % _theme,
+                  len(set(_id_widths)) == 1 and bool(_metric_shapes[0])
+                  and len(set(_metric_shapes)) == 1
+                  and all(width == _art_render._IDENTITY_CELLS for width in _id_widths)
+                  and all(shape[0] > 0 and shape[1] == 0 and shape[2] > 0 and shape[3] == 0
+                          for shape in _metric_shapes),
                   'id_widths=%r metric_shapes=%r' % (_id_widths, _metric_shapes))
             _m0 = [txt for kind, _, txt in _probes[0].items if kind == 'metric']
-            check('%s cards render /2000ms and /256MB dim limit references' % _theme,
-                  '/2000ms' in _m0[1] and '/256MB' in _m0[3] and '4\xa0MB' in _m0[2],
+            check('%s cards omit per-card limit references; values keep their units' % _theme,
+                  all('/2000ms' not in h and '/256MB' not in h for h in _rendered)
+                  and '12ms' in _m0[0] and '4\xa0MB' in _m0[2]
+                  and len(_m0[0]) == _art_render._RUNTIME_VAL_COL
+                  and len(_m0[2]) == _art_render._MEMORY_VAL_COL,
                   repr(_m0))
             _re_html = _rendered[3]
             _ac_html = _rendered[0]
@@ -2423,6 +2430,21 @@ def main():
                   'test-jump' in _re_html and 'display: inline;' in _re_html
                   and 'display: none; color: var(--redish);" href="test-jump"' in _ac_html,
                   're/ac jump visibility')
+
+        # Limits live once in the panel's top bar (modern/rail), not per card.
+        _art_panel_mod = importlib.import_module(pkg + '.core.cph_panel')
+        _art_s['panel_theme'] = 'modern'
+        _lbar_html, _lbar_text = _art_panel_mod.limits_bar_html(_art_view)
+        check('modern/rail top limits bar shows TL and ML once',
+              'limits-bar' in _lbar_html and 'TL\xa02000ms' in _lbar_text
+              and 'ML\xa0256MB' in _lbar_text
+              and _lbar_text == 'TL\xa02000ms\xa0·\xa0ML\xa0256MB',
+              '%r %r' % (_lbar_html, _lbar_text))
+        _art_s['panel_theme'] = 'classic'
+        check('classic gets no top limits bar (its template stays byte for byte)',
+              _art_panel_mod.limits_bar_html(_art_view) == ('', ''),
+              repr(_art_panel_mod.limits_bar_html(_art_view)))
+        _art_s['panel_theme'] = 'modern'
 
         # classic theme and panel_style=classic still render without KeyError.
         _art_s['panel_theme'] = 'classic'
@@ -6233,6 +6255,47 @@ def main():
     check('the build mode setting is shipped and documented',
           '"build_mode"' in settings_text and '"parallel_workers"' in settings_text)
 
+    # --- build_mode 'auto': release normally, next run Debug after an RE ---
+    _st_auto = importlib.import_module(pkg + '.core.cph_settings')
+    _saved_bm = _st_auto.get_settings().get('build_mode')
+    _st_auto.get_settings()['build_mode'] = 'auto'
+    try:
+        _auto_re = build_mode.note_verdicts('auto_case_a.cpp', ['AC', 'RE'])
+        check('build_mode auto switches a file to Debug after an RE run',
+              _auto_re == build_mode.MODE_DEBUG
+              and build_mode.get_mode('auto_case_a.cpp') == build_mode.MODE_DEBUG
+              and build_mode.label('auto_case_a.cpp') == 'DEBUG')
+        _auto_back = build_mode.note_verdicts('auto_case_a.cpp', ['AC', 'WA'])
+        check('build_mode auto switches back to Release when a run has no RE',
+              _auto_back == build_mode.MODE_RELEASE
+              and build_mode.get_mode('auto_case_a.cpp') == build_mode.MODE_RELEASE
+              and build_mode.label('auto_case_a.cpp') == '')
+        build_mode.note_verdicts('auto_case_b.cpp', ['RE'])
+        build_mode.toggle('auto_case_b.cpp')
+        check('a manual toggle wins over auto mode and is never overwritten',
+              build_mode.get_mode('auto_case_b.cpp') == build_mode.MODE_RELEASE
+              and build_mode.note_verdicts('auto_case_b.cpp', ['RE']) == ''
+              and build_mode.get_mode('auto_case_b.cpp') == build_mode.MODE_RELEASE)
+        _panel_auto = importlib.import_module(pkg + '.core.cph_panel')
+        _keep_stats = _panel_auto.stats_record_run
+        _panel_auto.stats_record_run = lambda *a, **k: None
+        try:
+            class _AutoTester(object):
+                tests = [type('T', (), {'verdict': {'name': 'RE'}})()]
+            _auto_mgr = tm.CphTestManagerCommand.__new__(tm.CphTestManagerCommand)
+            _auto_mgr.dbg_file = 'auto_case_panel.cpp'
+            _auto_mgr.tester = _AutoTester()
+            _auto_mgr.record_stats()
+        finally:
+            _panel_auto.stats_record_run = _keep_stats
+        check('a finished RE run triggers the auto Debug switch for the next run',
+              build_mode.get_mode('auto_case_panel.cpp') == build_mode.MODE_DEBUG)
+    finally:
+        if _saved_bm is None:
+            _st_auto.get_settings().pop('build_mode', None)
+        else:
+            _st_auto.get_settings()['build_mode'] = _saved_bm
+
     # Parallel runner: shape + worker clamping (the real-process behaviour is
     # covered by .workbuddy/harness_parallel.py).
     # on_done/on_progress are None on purpose: they go through
@@ -9739,6 +9802,70 @@ def main():
     check('a cleared compile chip stops reserving width',
           tm.estimate_panel_width_px(mgr_chip.view, _rows_with)
           > tm.estimate_panel_width_px(mgr_chip.view, _rows_without))
+
+    # --- aligned cards: padded cells are part of the measured width --------
+    # The renderer pads the identity chip and each metric cell with real
+    # NBSPs; if the width model leaves those cells out, auto-fit sizes the
+    # column narrower than the row it must hold and the trailing 'detail'
+    # action chip wraps to a second line (seen on a real 100-card panel).
+    render_mod = importlib.import_module(pkg + '.core.cph_render')
+    i18n_mod = importlib.import_module(pkg + '.core.cph_i18n')
+    st_mod = importlib.import_module(pkg + '.core.cph_settings')
+    panel_mod = importlib.import_module(pkg + '.core.cph_panel')
+    _prev_theme_w = st_mod.get_settings().get('panel_theme')
+    _prev_lang_w = getattr(i18n_mod, '_current_lang', 'en')
+    _prev_limits_w = panel_mod._limits_for
+    try:
+        panel_mod._limits_for = lambda view: (2000, 256)
+        st_mod.get_settings()['panel_theme'] = 'modern'
+        i18n_mod.set_lang('en')
+        _pad_card = tm.CphTestManagerCommand.Test('1\n')
+        _pad_card.verdict = verdict.get_verdict_by_name('OLE')
+        _pad_card.runtime = 4999
+        _pad_card.memory = '1023'
+        _pad_mgr = _fit_manager(_FitWindow([0, 0.5, 1]), [_pad_card],
+                                window_px=1366.0, em=8.247)
+        _aligned_rows = _pad_mgr._panel_chip_rows()
+        _aligned_card = [row for row in _aligned_rows if len(row) > 4][0]
+        check('aligned card rows are modelled with padded identity and metric cells',
+              isinstance(_aligned_card[0], tuple)
+              and len(_aligned_card) == 6
+              and len(_aligned_card[0][0]) == render_mod._IDENTITY_CELLS + 1
+              and all(isinstance(seg, tuple) for seg in _aligned_card)
+              and len(_aligned_card[1][0]) == render_mod._RUNTIME_VAL_COL
+              and len(_aligned_card[2][0]) == render_mod._MEMORY_VAL_COL,
+              '%r' % (_aligned_card,))
+        _aligned_est = tm.estimate_panel_width_px(_pad_mgr.view, _aligned_rows)
+        check('the widest aligned row fits half of a 1366-DIP window at the default ratio',
+              _aligned_est <= 0.5 * 1366.0,
+              'estimate=%.1f limit=%.1f' % (_aligned_est, 0.5 * 1366.0))
+        # The compact widths must still hold the longest label of every
+        # verdict, in both languages, with at least one pad cell.
+        _short_max = 0
+        _short_bad = []
+        for _vname in render_mod._VERDICT_SYMBOLS:
+            _short = render_mod._themed_verdict_text(_vname)
+            for _tl in ('test', u'\u6d4b\u8bd5'):
+                _plain = '%s %s' % (_tl, 100)
+                _a1, _w1 = render_mod._count_text_units(_short)
+                _a2, _w2 = render_mod._count_text_units(_plain)
+                _used = _a1 + 2 * _w1 + 1 + _a2 + 2 * _w2
+                _short_max = max(_short_max, _used)
+                _pad = render_mod.identity_pad_html(_short, _tl, 100)
+                if len(_short) == 0 or _used + len(_pad) > render_mod._IDENTITY_CELLS:
+                    _short_bad.append((_vname, _tl, _used, len(_pad)))
+        check('the identity column holds every verdict short name and test 100',
+              not _short_bad
+              and _short_max == render_mod._IDENTITY_CELLS - 1,
+              'max_used=%r cells=%r bad=%r'
+              % (_short_max, render_mod._IDENTITY_CELLS, _short_bad[:4]))
+    finally:
+        panel_mod._limits_for = _prev_limits_w
+        i18n_mod.set_lang(_prev_lang_w)
+        if _prev_theme_w is None:
+            st_mod.get_settings().pop('panel_theme', None)
+        else:
+            st_mod.get_settings()['panel_theme'] = _prev_theme_w
 
     # an empty panel still has the next-test chip to size itself on
     mgr_empty = _fit_manager(_FitWindow([0, 0.5, 1]), [])

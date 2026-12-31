@@ -3,7 +3,7 @@
 
     python tests/check_messages.py
 
-It lives beside run_tests.py and check_py33.py on purpose: those are the two
+It lives beside run_tests.py and check_py38.py on purpose: those are the two
 scripts CI runs, and .workbuddy/ is `export-ignore`d in .gitattributes and
 skipped by publish_api.py, so a step pointing into it would fail with
 "no such file or directory" on every runner.

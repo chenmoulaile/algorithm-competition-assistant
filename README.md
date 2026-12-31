@@ -55,7 +55,8 @@ reports whether the loaded copy is a folder or a zip.
 
 1. Open a C++ source file. The default settings cover C++ only. The compiler has to be on
    `PATH`.
-2. Press `Ctrl+Alt+B`. Each test gets a card in the panel on the right.
+2. Press `Ctrl+Alt+B`. Each test gets a card in the panel on the right; the problem limits
+   appear once at the top of the panel (`TL 2000ms · ML 256MB`), not on every card.
 3. Click `detail` for input, expected, actual, stderr and the diff. Click `edit` to open the
    input and answer tabs; saving the answer rejudges the test.
 4. The command palette (`Algorithm`) and `View → Algorithm Competition Assistant` expose the
@@ -119,6 +120,13 @@ replays the crash under gdb and looks for your frame in the backtrace. The defau
 build already carries `-g`, so that backtrace locates the line even in Release; `Ctrl+Alt+G`
 (Debug) is for turning otherwise non-crashing undefined behaviour into `RE`, not for getting
 a line number.
+
+The default `build_mode` is `"auto"`: normal runs stay in Release (`-O2`, fastest and true
+timing). When a run of a file has a Runtime Error, the NEXT run of that file switches to
+Debug automatically to catch out-of-bounds access, signed overflow and assertion failures
+and name the crash line; if that run has no RE it switches back to Release. A file where
+you picked a mode manually with `Ctrl+Alt+G` keeps your choice; set `"release"` or `"debug"`
+in the settings to pin the mode outright.
 
 Debug adds
 `-g -fsanitize=undefined -fsanitize-trap=undefined -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS`.
@@ -433,8 +441,9 @@ Text printed by a checker itself is never touched.
   4050-4204, Python 3.14 on 4205+ (3.8 was removed from the binary there and `3.8` is the
   documented spelling that selects 3.14). `tests/check_py38.py` keeps the code inside that
   range and rejects modules and APIs that 3.9-3.14 removed.
-- Tests: `python tests/run_tests.py`, currently 1228 checks, 0 failures, using a fake
-  `sublime` module and no third-party packages.
+- Tests: `python tests/run_tests.py`, currently 1388 checks on Windows (1390 on POSIX,
+  which adds two process-group checks), 0 failures, using a fake `sublime` module and no
+  third-party packages. `tests/check_perf.py` holds the performance regression gates.
 - CI runs Linux (3.9, 3.12 and 3.14), Windows and macOS.
 - Bump `VERSION` in `plugin_init.py`. A release adds a `messages/<version>.txt` file, the
   matching `messages.json` key and a `# vX.Y.Z` heading in `RELEASE_NOTES_CN.md`;

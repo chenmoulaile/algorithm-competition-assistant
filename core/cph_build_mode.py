@@ -36,6 +36,7 @@ README 里一直写着"想要 RE 行号请手动给 compile_cmd 加 -fsanitize"�
 import os
 import re
 
+from .cph_locks import LockedDict, LockedSet
 from .cph_settings import get_settings
 
 #: A quoted segment ("...") or a single-quoted one. A plain path with
@@ -55,7 +56,14 @@ def _tidy(cmd):
 
 MODE_RELEASE = 'release'
 MODE_DEBUG = 'debug'
+MODE_AUTO = 'auto'
 MODES = (MODE_RELEASE, MODE_DEBUG)
+#: Values accepted by the 'build_mode' setting. 'auto' keeps normal runs in
+#: Release (true timing, -O2 speed) and switches the NEXT run of a file to
+#: Debug only when a finished run of that file had a Runtime Error, so the
+#: sanitizer/assertions can turn hidden undefined behaviour into a located
+#: RE; a later run without RE switches back to Release automatically.
+SETTING_MODES = (MODE_RELEASE, MODE_DEBUG, MODE_AUTO)
 
 #: The sanitizer form debug mode adds when the command has none of its own.
 #: -fsanitize-trap=undefined turns every UBSan check into a ud2 instruction, so
@@ -94,7 +102,10 @@ _DEBUG_SYM = re.compile(r'(?:^|\s)-g\b')
 #: when the user wrote them into compile_cmd by hand.
 _ASSERT_FLAG = re.compile(r'-D_GLIBCXX_(?:ASSERTIONS|DEBUG)\b')
 
-_modes = {}
+#: Manual per-file overrides (release/debug); they win over 'auto'.
+_modes = LockedDict()
+#: Files whose last finished run had an RE while 'build_mode' is 'auto'.
+_auto_debug = LockedSet()
 
 
 def default_mode():
@@ -103,19 +114,26 @@ def default_mode():
 		mode = get_settings().get('build_mode', MODE_RELEASE)
 	except Exception:
 		return MODE_RELEASE
-	return mode if mode in MODES else MODE_RELEASE
+	return mode if mode in SETTING_MODES else MODE_RELEASE
 
 
 def get_mode(file):
-	"""Current build mode for a source file.
+	"""Current effective build mode for a source file (release or debug).
 
-	A per-file toggle wins; otherwise the 'build_mode' setting decides.
+	A per-file manual toggle wins; otherwise 'build_mode' decides. In 'auto' a
+	file whose last finished run contained an RE is built in Debug so the
+	sanitizer and assertions can locate the undefined behaviour; normal runs
+	stay in Release for real timing and speed.
 	"""
-	if file:
-		stored = _modes.get(_norm(file))
+	norm = _norm(file) if file else None
+	if norm:
+		stored = _modes.get(norm)
 		if stored:
 			return stored
-	return default_mode()
+	requested = default_mode()
+	if requested == MODE_AUTO:
+		return MODE_DEBUG if (norm and norm in _auto_debug) else MODE_RELEASE
+	return requested if requested in MODES else MODE_RELEASE
 
 
 def set_mode(file, mode):
@@ -129,6 +147,31 @@ def toggle(file):
 	"""Flip the mode and return the new one."""
 	new = MODE_DEBUG if get_mode(file) == MODE_RELEASE else MODE_RELEASE
 	return set_mode(file, new)
+
+
+def note_verdicts(file, verdicts):
+	"""Feed a finished run's verdict names to the 'auto' mode.
+
+	Returns the mode it switched to ('debug' after an RE, 'release' once a
+	run has no RE) or '' when nothing changed. Only acts while the setting is
+	'auto' and the file has no manual per-file override: an explicit
+	Ctrl+Alt+G choice always wins and is never changed behind the user's back.
+	"""
+	norm = _norm(file) if file else None
+	if not norm or default_mode() != MODE_AUTO or norm in _modes:
+		return ''
+	names = [str(v).upper() for v in (verdicts or []) if v]
+	has_re = 'RE' in names
+	was_debug = norm in _auto_debug
+	if has_re:
+		if was_debug:
+			return ''
+		_auto_debug.add(norm)
+		return MODE_DEBUG
+	if was_debug:
+		_auto_debug.discard(norm)
+		return MODE_RELEASE
+	return ''
 
 
 def _norm(file):
@@ -182,7 +225,7 @@ def transform(cmd, mode):
 
 # Named compile profiles are selected per source file. The definitions live in
 # each language's run_settings entry so C++ and C can have different commands.
-_profiles = {}
+_profiles = LockedDict()
 
 
 def profiles_for_file(file):
